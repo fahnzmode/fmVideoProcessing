@@ -252,51 +252,51 @@ function Invoke-Handbrake {
                 $fullDestinationPath = Join-Path $fullDestinationDirectory $_.Name
         
                 ### Source Options
-                    $args = @()
-                    #$args += "--verbose"
-                    $args += "--input", $_.FullName        # source file
+                    $handbrakeArgs = @()
+                    #$handbrakeArgs += "--verbose"
+                    $handbrakeArgs += "--input", $_.FullName        # source file
         
                 ### Destination Options
-                    $args += "--output", $fullDestinationPath # destination file
-                    $args += "--format", "av_mkv"        # container file type
-                    $args += "--markers"                 # add chapter markers
+                    $handbrakeArgs += "--output", $fullDestinationPath # destination file
+                    $handbrakeArgs += "--format", "av_mkv"        # container file type
+                    $handbrakeArgs += "--markers"                 # add chapter markers
         
                 ### Video Options
                     # 10-bit encode for HDR / >8-bit sources so PQ gradients don't band; plain 8-bit x265 otherwise for device compatibility
-                    $args += "--encoder", $(if ($isHighBitDepth) { "x265_10bit" } else { "x265" })
-                    $args += "--quality", "24.0"    # video quality (lower is better but larger file size)
-                    $args += "--cfr"                # constant framerate
+                    $handbrakeArgs += "--encoder", $(if ($isHighBitDepth) { "x265_10bit" } else { "x265" })
+                    $handbrakeArgs += "--quality", "24.0"    # video quality (lower is better but larger file size)
+                    $handbrakeArgs += "--cfr"                # constant framerate
         
                 ### Audio Options
                     if ($numAudio -gt 0) {
-                        $args += "--audio", ($includeAudioTracks -join ',')             # audio tracks
-                        $args += "--aencoder", "ac3"
+                        $handbrakeArgs += "--audio", ($includeAudioTracks -join ',')             # audio tracks
+                        $handbrakeArgs += "--aencoder", "ac3"
                     }
         
                 ### Picture Settings
-                    $args += "--crop", "0:0:0:0"
-                    $args += "--loose-anamorphic"
+                    $handbrakeArgs += "--crop", "0:0:0:0"
+                    $handbrakeArgs += "--loose-anamorphic"
         
                 ### Filters
                     if ($needsDecomb) {
-                        $args += "--decomb=bob"
+                        $handbrakeArgs += "--decomb=bob"
                     }
         
                 ### Subtitle Options
                     if ($numSubtitle -gt 0) {
                         # if ($firstAudioTrackIsEnglish) {
-                        #     $args += "--subtitle", "scan,$($includeSubtitleTracks -join ',')" # forced subtitle scan if first track is english
-                        #     $args += "--subtitle-burned", "scan"
-                        #     $args += "--native-language", "eng"
+                        #     $handbrakeArgs += "--subtitle", "scan,$($includeSubtitleTracks -join ',')" # forced subtitle scan if first track is english
+                        #     $handbrakeArgs += "--subtitle-burned", "scan"
+                        #     $handbrakeArgs += "--native-language", "eng"
                         # }
                         # else {
-                            $args += "--subtitle", ($includeSubtitleTracks -join ',')
+                            $handbrakeArgs += "--subtitle", ($includeSubtitleTracks -join ',')
                         # }
                     }
                 
-                Write-Host "COMMAND: HandBrakeCLI $args" -ForegroundColor Green
-                if ($PSCmdlet.ShouldProcess("$args", "HandBrakeCli")) {
-                    & HandBrakeCLI $args
+                Write-Host "COMMAND: HandBrakeCLI $handbrakeArgs" -ForegroundColor Green
+                if ($PSCmdlet.ShouldProcess("$handbrakeArgs", "HandBrakeCli")) {
+                    & HandBrakeCLI $handbrakeArgs
                 }
             }
         }
