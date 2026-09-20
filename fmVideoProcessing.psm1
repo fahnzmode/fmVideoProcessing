@@ -61,7 +61,8 @@ function Invoke-MakeMkv {
     Write-Host "Scanning disc titles" -ForegroundColor Blue
     $titles = Get-MakeMkvTitle (& makemkvcon64 -r --cache=1 --minlength=0 info $sourceArg)
 
-    $baseArgs = '--decrypt', '--directio=true', '--cache=1024', "--minlength=$MinLengthSeconds", 'mkv', '--progress=stdout', $sourceArg
+    # --minlength must match the info scan above (0): MakeMKV renumbers titles when it filters them out, which would shift every title id
+    $baseArgs = '--decrypt', '--directio=true', '--cache=1024', '--minlength=0', 'mkv', '--progress=stdout', $sourceArg
     if ($titles) {
         $selected = if ($NoDedupe) { $titles | Where-Object { $_.Seconds -ge $MinLengthSeconds } }
                     else { Select-MakeMkvTitle $titles -MinLengthSeconds $MinLengthSeconds }
