@@ -419,6 +419,7 @@ function Get-VideoToolStatus {
             Name      = $tool.Name
             Command   = $tool.Command
             WingetId  = $tool.WingetId
+            Exe       = $tool.Exe
             Path      = $path
             Installed = $installed
             Latest    = $latestVersion
@@ -486,14 +487,18 @@ function Confirm-VideoToolUpdate {
             foreach ($command in $commands) {
                 Write-Host "[COMMAND] $command" -ForegroundColor Green
                 Invoke-Expression $command
-                if ($LASTEXITCODE -ne 0) { Write-Warning "winget exited with code $LASTEXITCODE" }
+                if ($LASTEXITCODE -eq -1978335189) {
+                    # 0x8A15002B: winget sees nothing newer, so this shell's alias is likely pointing at an older copy
+                    Write-Host "Already up to date per winget. If it still shows as outdated, this session's alias points at an older copy." -ForegroundColor Yellow
+                }
+                elseif ($LASTEXITCODE -ne 0) { Write-Warning "winget exited with code $LASTEXITCODE" }
             }
             # winget installs some of these as portable packages in a new folder, leaving your Set-Alias lines pointing at the old exe
             foreach ($tool in $outdated) {
                 $roots = "$env:LOCALAPPDATA\Microsoft\WinGet\Packages", "$env:ProgramFiles\WinGet\Packages"
                 $newExe = $roots | Where-Object { Test-Path $_ } | ForEach-Object {
                     Get-ChildItem $_ -Directory -Filter "$($tool.WingetId)_*" | ForEach-Object {
-                        Get-ChildItem $_.FullName -Recurse -Filter $tool.Exe
+                        Get-ChildItem $_.FullName -Recurse -File -Filter $tool.Exe
                     }
                 } | Select-Object -First 1
                 if ($newExe -and $newExe.FullName -ne $tool.Path) {
