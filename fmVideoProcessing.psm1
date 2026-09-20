@@ -31,11 +31,9 @@ function Invoke-MakeMkv {
         [parameter(Position=0,ValueFromPipeline=$true)]
         [string]$SourceDirectory = 'D:\',
         [string]$DestinationDirectory = 'C:\Users\tony\Desktop\Video\_tmp\.rip\MakeMKV',
-        [int]$MinLengthMins = 0
+        [int]$MinLengthSeconds = 5,
+        [switch]$NoDedupe
     )
-
-    $makeMkvArgs = '--decrypt', '--directio=true', '--cache=1024'
-    $makeMkvArgs += "--minlength=$($MinLengthMins * 60)"
 
     if ($SourceDirectory -match "^([A-Za-z]{1}:)\\?$") {
         Write-Host "Root drive path detected" -ForegroundColor Blue
@@ -60,13 +58,89 @@ function Invoke-MakeMkv {
     }
     New-Item -Path $fullWorkingPath -ItemType Directory | Out-Null
 
-    $makeMkvArgs += 'mkv', '--progress=stdout', $sourceArg, 'all', $fullWorkingPath
-    Write-Host "[COMMAND] makemkvcon64 $makeMkvArgs" -ForegroundColor Green
-    if ($PSCmdlet.ShouldProcess("$makeMkvArgs", "MakeMkvCon64")) {
-        & makemkvcon64 $makeMkvArgs | Write-Host
+    Write-Host "Scanning disc titles" -ForegroundColor Blue
+    $titles = Get-MakeMkvTitle (& makemkvcon64 -r --cache=1 --minlength=0 info $sourceArg)
+
+    $baseArgs = '--decrypt', '--directio=true', '--cache=1024', "--minlength=$MinLengthSeconds", 'mkv', '--progress=stdout', $sourceArg
+    if ($titles) {
+        $selected = if ($NoDedupe) { $titles | Where-Object { $_.Seconds -ge $MinLengthSeconds } }
+                    else { Select-MakeMkvTitle $titles -MinLengthSeconds $MinLengthSeconds }
+        $ripCommands = $selected | ForEach-Object { , ($baseArgs + $_.Id + $fullWorkingPath) }
+    }
+    else {
+        Write-Warning "Could not read title list, ripping all titles"
+        $ripCommands = , ($baseArgs + 'all' + $fullWorkingPath)
+    }
+
+    foreach ($ripArgs in $ripCommands) {
+        Write-Host "[COMMAND] makemkvcon64 $ripArgs" -ForegroundColor Green
+        if ($PSCmdlet.ShouldProcess("$ripArgs", "MakeMkvCon64")) {
+            & makemkvcon64 $ripArgs | Write-Host
+        }
     }
 
     Write-Output $fullWorkingPath
+}
+
+# Parses `makemkvcon -r info` output (TINFO lines) into one object per title
+function Get-MakeMkvTitle {
+    param(
+        [string[]]$InfoLines
+    )
+
+    $fields = @{}
+    foreach ($line in $InfoLines) {
+        if ($line -match '^TINFO:(\d+),(\d+),\d+,"(.*)"$') {
+            $id = [int]$matches[1]
+            if (!$fields.ContainsKey($id)) { $fields[$id] = @{} }
+            $fields[$id][[int]$matches[2]] = $matches[3]
+        }
+    }
+
+    foreach ($id in ($fields.Keys | Sort-Object)) {
+        $f = $fields[$id]
+        [pscustomobject]@{
+            Id       = $id
+            Seconds  = [int][TimeSpan]::Parse($f[9]).TotalSeconds
+            Bytes    = [int64]$f[11]
+            Chapters = [int]$f[8]
+            Segments = $f[26]   # source clip numbers, e.g. "7,2"
+        }
+    }
+}
+
+# Drops titles that would just rip the same video twice, and titles shorter than MinLengthSeconds
+function Select-MakeMkvTitle {
+    param(
+        [pscustomobject[]]$Title,
+        [int]$MinLengthSeconds
+    )
+
+    # Same clips, length and size: playlist variants of one title. Keep the one with the most chapters.
+    $kept = $Title | Group-Object { "$($_.Segments)|$($_.Seconds)|$($_.Bytes)" } | ForEach-Object {
+        $winner, $rest = $_.Group | Sort-Object @{ Expression = 'Chapters'; Descending = $true }, Id
+        foreach ($t in $rest) {
+            Write-Host "Skipping title $($t.Id) - duplicate of title $($winner.Id)" -ForegroundColor Blue
+        }
+        $winner
+    }
+
+    # "Play all" playlists: every clip already exists as its own title
+    $singleClips = $kept | Where-Object { $_.Segments -notmatch ',' } | ForEach-Object { $_.Segments }
+    $kept = $kept | Where-Object {
+        $isPlayAll = $_.Segments -match ',' -and !($_.Segments -split ',' | Where-Object { $_ -notin $singleClips })
+        if ($isPlayAll) {
+            Write-Host "Skipping title $($_.Id) - plays clips $($_.Segments), each ripped as its own title" -ForegroundColor Blue
+        }
+        !$isPlayAll
+    }
+
+    $kept | Where-Object {
+        if ($_.Seconds -lt $MinLengthSeconds) {
+            Write-Host "Skipping title $($_.Id) - $($_.Seconds)s is under the $($MinLengthSeconds)s minimum" -ForegroundColor Blue
+        }
+        $_.Seconds -ge $MinLengthSeconds
+    }
 }
 
 function Confirm-EnglishCode {
@@ -164,6 +238,13 @@ function Invoke-Handbrake {
                     }
                 }
 
+                $videoFormat, $scanType, $bitDepth, $hdrFormat = ((mediainfo --Inform='Video;%Format%|%ScanType%|%BitDepth%|%HDR_Format%' $_.FullName) | Select-Object -First 1) -split '\|'
+                $isHighBitDepth = ([int]$bitDepth -gt 8) -or [bool]$hdrFormat
+                # MediaInfo reports no scan type for HEVC (UHD Blu-ray is progressive-only), so treat it as progressive.
+                # Otherwise only an explicit "Progressive" skips decomb; unknown/empty is treated as possibly interlaced.
+                $needsDecomb = -not ($scanType -eq 'Progressive' -or $videoFormat -eq 'HEVC')
+                Write-Host "Video $videoFormat, scan type '$scanType', bit depth '$bitDepth', HDR '$hdrFormat'" -ForegroundColor Blue
+
                 $fullDestinationDirectory = Join-Path $DestinationDirectory $sourceDirectoryName
                 if (!(Test-Path $fullDestinationDirectory)) {
                     New-Item -Path $fullDestinationDirectory -ItemType Directory
@@ -181,7 +262,8 @@ function Invoke-Handbrake {
                     $args += "--markers"                 # add chapter markers
         
                 ### Video Options
-                    $args += "--encoder", "x265"    # use H.265 encoder
+                    # 10-bit encode for HDR / >8-bit sources so PQ gradients don't band; plain 8-bit x265 otherwise for device compatibility
+                    $args += "--encoder", $(if ($isHighBitDepth) { "x265_10bit" } else { "x265" })
                     $args += "--quality", "24.0"    # video quality (lower is better but larger file size)
                     $args += "--cfr"                # constant framerate
         
@@ -196,7 +278,9 @@ function Invoke-Handbrake {
                     $args += "--loose-anamorphic"
         
                 ### Filters
-                    $args += "--decomb=bob"
+                    if ($needsDecomb) {
+                        $args += "--decomb=bob"
+                    }
         
                 ### Subtitle Options
                     if ($numSubtitle -gt 0) {
