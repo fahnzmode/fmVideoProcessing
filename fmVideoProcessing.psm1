@@ -69,7 +69,8 @@ function Invoke-MakeMkv {
     if ($titles) {
         $selected = if ($NoDedupe) { $titles | Where-Object { $_.Seconds -ge $MinLengthSeconds } }
                     else { Select-MakeMkvTitle $titles -MinLengthSeconds $MinLengthSeconds }
-        $ripCommands = $selected | ForEach-Object { , ($baseArgs + $_.Id + $fullWorkingPath) }
+        # @() keeps this a list of argument arrays when only one title is selected
+        $ripCommands = @($selected | ForEach-Object { , ($baseArgs + $_.Id + $fullWorkingPath) })
     }
     else {
         Write-Warning "Could not read title list, ripping all titles"
