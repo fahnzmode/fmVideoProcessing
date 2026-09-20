@@ -48,7 +48,7 @@ function Invoke-MakeMkv {
     }
     else {
         $sourceArg += "file:$SourceDirectory"
-        $destinationFolderName = $SourceDirectory.Name
+        $destinationFolderName = Split-Path $SourceDirectory.TrimEnd('\') -Leaf
     }
 
     $fullWorkingPath = (Join-Path $DestinationDirectory $destinationFolderName)
@@ -73,10 +73,26 @@ function Invoke-MakeMkv {
         $ripCommands = , ($baseArgs + 'all' + $fullWorkingPath)
     }
 
+    $failedRips = 0
     foreach ($ripArgs in $ripCommands) {
         Write-Host "[COMMAND] makemkvcon64 $ripArgs" -ForegroundColor Green
         if ($PSCmdlet.ShouldProcess("$ripArgs", "MakeMkvCon64")) {
             & makemkvcon64 $ripArgs | Write-Host
+            if ($LASTEXITCODE -ne 0) {
+                Write-Error "makemkvcon64 exited with code $LASTEXITCODE for: $ripArgs"
+                $failedRips++
+            }
+        }
+    }
+
+    # Not emitting the path stops a piped Invoke-Handbrake from encoding a partial rip
+    if ($failedRips) {
+        throw "$failedRips rip(s) failed, see errors above. Files so far are in '$fullWorkingPath'"
+    }
+    if (!$WhatIfPreference -and $selected) {
+        $ripped = @(Get-ChildItem $fullWorkingPath -Filter *.mkv).Count
+        if ($ripped -lt @($selected).Count) {
+            Write-Warning "Expected $(@($selected).Count) files but found $ripped in '$fullWorkingPath'"
         }
     }
 
@@ -174,7 +190,7 @@ function Invoke-Handbrake {
         $sourceDirectoryName = (Get-Item $SourceDirectory).Name
     }
     else {
-        exit 1
+        throw "Source directory '$SourceDirectory' not found"
     }
     # https://handbrake.fr/docs/en/latest/cli/cli-options.html
     # https://handbrake.fr/docs/en/latest/technical/official-presets.html
@@ -191,7 +207,7 @@ function Invoke-Handbrake {
                 if ($MinLengthMins -and $durationMinutes -lt $MinLengthMins) {
                     $doAdd = $false
                 }
-                if ($doAdd -and $MaxLengthMins -and $durationMinutes -gt $MinLengthMins) {
+                if ($doAdd -and $MaxLengthMins -and $durationMinutes -gt $MaxLengthMins) {
                     $doAdd = $false
                 }    
                 if (!$doAdd) {
@@ -295,13 +311,14 @@ function Invoke-Handbrake {
                         # }
                     }
                 
+                $filesToProcess += $_.FullName
                 Write-Host "COMMAND: HandBrakeCLI $handbrakeArgs" -ForegroundColor Green
                 if ($PSCmdlet.ShouldProcess("$handbrakeArgs", "HandBrakeCli")) {
                     & HandBrakeCLI $handbrakeArgs
                 }
             }
         }
-    Write-Host "Found $($filesToProcess.Count) files to process" -ForegroundColor Blue
+    Write-Host "Processed $($filesToProcess.Count) files" -ForegroundColor Blue
 }
 
 Export-ModuleMember -Function Invoke-MakeMkv
