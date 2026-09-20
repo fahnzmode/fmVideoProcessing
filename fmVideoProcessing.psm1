@@ -30,7 +30,7 @@ function Invoke-MakeMkv {
     param(
         [parameter(Position=0,ValueFromPipeline=$true)]
         [string]$SourceDirectory = 'D:\',
-        [string]$DestinationDirectory = 'M:\Video\_tmp\.rip\MakeMKV',
+        [string]$DestinationDirectory = 'C:\Users\tony\Desktop\Video\_tmp\.rip\MakeMKV',
         [int]$MinLengthMins = 0
     )
 
@@ -38,13 +38,13 @@ function Invoke-MakeMkv {
     $makeMkvArgs += "--minlength=$($MinLengthMins * 60)"
 
     if ($SourceDirectory -match "^([A-Za-z]{1}:)\\?$") {
-        Write-Host "Root drive path detected"
+        Write-Host "Root drive path detected" -ForegroundColor Blue
         $driveInfoRaw = & makemkvcon64 -r --cache=1 info disc:9999 | Select-String "DRV:.*\`"$($matches.1)\`"$"
         $driveInfo = $driveInfoRaw -split ','
         $driveIndex = $driveInfo[0] -replace 'DRV:', ''
         $volumeName = $driveInfo[5] -replace '"', ''
-        Write-Host "Found drive index '$driveIndex'"
-        Write-Host "Found volume name '$volumeName'"
+        Write-Host "Found drive index '$driveIndex'" -ForegroundColor Blue
+        Write-Host "Found volume name '$volumeName'" -ForegroundColor Blue
         $destinationFolderName = $volumeName
         $sourceArg += "disc:$driveIndex"
     }
@@ -88,7 +88,7 @@ function Invoke-Handbrake {
         [parameter(Position=0,ValueFromPipeline=$true)]
         [string]$SourceDirectory,
         [Parameter(Position=1)]
-        [string]$DestinationDirectory = 'M:\Video\_tmp\.rip\Handbrake',
+        [string]$DestinationDirectory = 'C:\Users\tony\Desktop\Video\_tmp\.rip\Handbrake',
         [string[]]$AudioLang,
         [string[]]$SubtitleLang,
         [int]$MinLengthMins,
@@ -106,7 +106,7 @@ function Invoke-Handbrake {
     $filesToProcess = @()
     Get-ChildItem $SourceDirectory -Filter *.mkv | 
         ForEach-Object {
-            Write-Host "Inspecting '$_'"
+            Write-Host "Inspecting '$_'" -ForegroundColor Blue
             
             $doAdd = $true
             if ($MinLengthMins -or $MaxLengthMins) {
@@ -120,7 +120,7 @@ function Invoke-Handbrake {
                     $doAdd = $false
                 }    
                 if (!$doAdd) {
-                    Write-Host "Skipping file - $($durationMinutes)m outside of target range"
+                    Write-Host "Skipping file - $($durationMinutes)m outside of target range" -ForegroundColor Blue
                 }
             }
             
@@ -128,13 +128,14 @@ function Invoke-Handbrake {
                 $numAudio = mediainfo --Inform='General;%AudioCount%' $_.FullName
                 if (!$numAudio) { $numAudio = 0 }
                 $audioLangs = (mediainfo --Inform='Audio;%Language%,' $_.FullName) -split ','
-                Write-Host "Found $numAudio audio tracks - $audioLangs"
-    
-                $includeAudioTracks = @(1) # always include the first track (usually will be the original language on foreign films)
+                Write-Host "Found $numAudio audio tracks - $audioLangs" -ForegroundColor Blue
+                
+                $includeAudioTracks = @()
+                #$includeAudioTracks = @(1) # always include the first track (usually will be the original language on foreign films)
                 #$isFirstAudioTrackEnglish = $false
-                for ($i = 1; $i -le $audioLangs.Count; $i++) {
+                for ($i = 1; $i -le $numAudio; $i++) {
                     $index = $i - 1
-                    if ($audioLangs[$index]) {
+                    #if ($audioLangs[$index]) {
                         #if (Confirm-EnglishCode($audioLangs[$index])) {
                         #    if ($i -eq 1) { 
                         #        $isFirstAudioTrackEnglish = $true 
@@ -144,13 +145,13 @@ function Invoke-Handbrake {
                         #    }
                             #break
                         #}
-                    }
+                    #}
                 }
     
                 $numSubtitle = mediainfo --Inform='General;%TextCount%' $_.FullName
                 if (!$numSubtitle) { $numSubtitle = 0 }
                 $subtitleLangs = (mediainfo --Inform='Text;%Language%,' $_.FullName) -split ','
-                Write-Host "Found $numSubtitle subtitle tracks - $subtitleLangs"
+                Write-Host "Found $numSubtitle subtitle tracks - $subtitleLangs" -ForegroundColor Blue
     
                 $includeSubtitleTracks = @()
                 for ($i = 1; $i -le $subtitleLangs.Count; $i++) {
@@ -215,7 +216,7 @@ function Invoke-Handbrake {
                 }
             }
         }
-    Write-Host "Found $($filesToProcess.Count) files to process"
+    Write-Host "Found $($filesToProcess.Count) files to process" -ForegroundColor Blue
 }
 
 Export-ModuleMember -Function Invoke-MakeMkv
