@@ -32,8 +32,11 @@ function Invoke-MakeMkv {
         [string]$SourceDirectory = 'D:\',
         [string]$DestinationDirectory = 'C:\Users\tony\Desktop\Video\_tmp\.rip\MakeMKV',
         [int]$MinLengthSeconds = 5,
-        [switch]$NoDedupe
+        [switch]$NoDedupe,
+        [switch]$SkipUpdateCheck
     )
+
+    if (!$SkipUpdateCheck) { Confirm-VideoToolUpdate }
 
     if ($SourceDirectory -match "^([A-Za-z]{1}:)\\?$") {
         Write-Host "Root drive path detected" -ForegroundColor Blue
@@ -183,8 +186,11 @@ function Invoke-Handbrake {
         [string[]]$AudioLang,
         [string[]]$SubtitleLang,
         [int]$MinLengthMins,
-        [int]$MaxLengthMins
+        [int]$MaxLengthMins,
+        [switch]$SkipUpdateCheck
     )
+
+    if (!$SkipUpdateCheck) { Confirm-VideoToolUpdate }
 
     if (Test-Path $SourceDirectory) {
         $sourceDirectoryName = (Get-Item $SourceDirectory).Name
@@ -321,5 +327,188 @@ function Invoke-Handbrake {
     Write-Host "Processed $($filesToProcess.Count) files" -ForegroundColor Blue
 }
 
+#region Tool update checks
+# Tools this module shells out to. WingetId is used to look up the latest release.
+$script:VideoTools = @(
+    [pscustomobject]@{ Name = 'MakeMKV';      Command = 'makemkvcon64'; WingetId = 'GuinpinSoft.MakeMKV';      Exe = 'makemkvcon64.exe' }
+    [pscustomobject]@{ Name = 'HandBrakeCLI'; Command = 'HandBrakeCLI'; WingetId = 'HandBrake.HandBrake.CLI'; Exe = 'HandBrakeCLI.exe' }
+    [pscustomobject]@{ Name = 'MediaInfo';    Command = 'mediainfo';    WingetId = 'MediaArea.MediaInfo';     Exe = 'MediaInfo.exe' }
+)
+$script:UpdateStatePath = Join-Path $env:LOCALAPPDATA 'fmVideoProcessing\updatecheck.json'
+
+function ConvertTo-ToolVersion {
+    param([string]$Text)
+    if ($Text -match '\d+(\.\d+){1,3}') { [version]$matches[0] }
+}
+
+# Dates are stored as yyyyMMdd because ConvertFrom-Json turns ISO-looking dates into DateTime
+function Read-UpdateState {
+    $state = [pscustomobject]@{ CheckedOn = $null; PromptedOn = $null; Latest = @() }
+    if (Test-Path $script:UpdateStatePath) {
+        try {
+            $json = Get-Content $script:UpdateStatePath -Raw | ConvertFrom-Json
+            $state.CheckedOn = $json.CheckedOn
+            $state.PromptedOn = $json.PromptedOn
+            $state.Latest = @($json.Latest)
+        }
+        catch { Write-Verbose "Ignoring unreadable update state: $_" }
+    }
+    $state
+}
+
+function Save-UpdateState {
+    param($State)
+    New-Item -Path (Split-Path $script:UpdateStatePath) -ItemType Directory -Force | Out-Null
+    $State | ConvertTo-Json -Depth 4 | Set-Content $script:UpdateStatePath
+}
+
+function Get-ToolPath {
+    param($Tool)
+    $cmd = Get-Command $Tool.Command -ErrorAction SilentlyContinue | Select-Object -First 1
+    if ($cmd) {
+        if ($cmd.CommandType -eq 'Alias') { $cmd.ResolvedCommand.Source } else { $cmd.Source }
+    }
+}
+
+function Get-ToolInstalledVersion {
+    param($Tool, [string]$Path)
+    if ($Tool.Name -eq 'HandBrakeCLI') {
+        # HandBrakeCLI.exe has no version resource, so read it from --version
+        ConvertTo-ToolVersion ("$(& $Path --version 2>&1 | Select-String 'HandBrake\s+\d' | Select-Object -First 1)")
+    }
+    else {
+        ConvertTo-ToolVersion (Get-Item $Path).VersionInfo.ProductVersion
+    }
+}
+
+<#
+.SYNOPSIS
+Compares the installed MakeMKV, HandBrakeCLI and MediaInfo against the latest winget releases.
+.DESCRIPTION
+The installed version is read from the executable the module actually uses (the alias target).
+The latest versions come from winget and are cached for the rest of the day; -Refresh forces a new lookup.
+#>
+function Get-VideoToolStatus {
+    [cmdletbinding()]
+    param(
+        [switch]$Refresh
+    )
+
+    $state = Read-UpdateState
+    $today = Get-Date -Format 'yyyyMMdd'
+    if ($Refresh -or $state.CheckedOn -ne $today) {
+        $latest = foreach ($tool in $script:VideoTools) {
+            try {
+                $line = winget show --id $tool.WingetId --exact --source winget --accept-source-agreements 2>$null |
+                    Select-String '^Version:\s*(.+)$' | Select-Object -First 1
+                if ($line) { [pscustomobject]@{ Id = $tool.WingetId; Version = $line.Matches[0].Groups[1].Value.Trim() } }
+            }
+            catch { Write-Verbose "winget lookup failed for $($tool.WingetId): $_" }
+        }
+        # Saved even when empty (winget missing / offline) so we don't retry on every run today
+        $state.CheckedOn = $today
+        $state.Latest = @($latest)
+        Save-UpdateState $state
+    }
+
+    foreach ($tool in $script:VideoTools) {
+        $path = Get-ToolPath $tool
+        $installed = if ($path) { Get-ToolInstalledVersion $tool $path }
+        $latestVersion = ConvertTo-ToolVersion (($state.Latest | Where-Object { $_.Id -eq $tool.WingetId }).Version)
+        [pscustomobject]@{
+            Name      = $tool.Name
+            Command   = $tool.Command
+            WingetId  = $tool.WingetId
+            Path      = $path
+            Installed = $installed
+            Latest    = $latestVersion
+            Outdated  = [bool]($installed -and $latestVersion -and $installed -lt $latestVersion)
+        }
+    }
+}
+
+<#
+.SYNOPSIS
+Warns when a wrapped tool is out of date and offers to update it, at most once per day.
+.DESCRIPTION
+Called at the start of Invoke-MakeMkv and Invoke-Handbrake. When something is outdated you can update now,
+print the winget commands to run yourself, skip until tomorrow, or cancel the operation (asked again next run).
+-Action answers without prompting, for scripts. Nothing is prompted when input is redirected.
+#>
+function Confirm-VideoToolUpdate {
+    [cmdletbinding()]
+    param(
+        [ValidateSet('Prompt', 'Update', 'Commands', 'Skip', 'Cancel')]
+        [string]$Action = 'Prompt',
+        [switch]$Force
+    )
+
+    $today = Get-Date -Format 'yyyyMMdd'
+    if (!$Force -and (Read-UpdateState).PromptedOn -eq $today) { return }
+
+    $outdated = @(Get-VideoToolStatus -Refresh:$Force | Where-Object { $_.Outdated })
+    if (!$outdated) { return }
+
+    Write-Host "Newer versions of tools used by this module are available:" -ForegroundColor Yellow
+    foreach ($tool in $outdated) {
+        Write-Host ("  {0,-13} {1} -> {2}" -f $tool.Name, $tool.Installed, $tool.Latest) -ForegroundColor Yellow
+    }
+    $commands = $outdated | ForEach-Object {
+        "winget install --id $($_.WingetId) --exact --source winget --accept-package-agreements --accept-source-agreements"
+    }
+
+    if ($Action -eq 'Prompt') {
+        if ([Console]::IsInputRedirected -or ![Environment]::UserInteractive) {
+            Write-Warning "Not prompting (non-interactive). To update, run:`n$($commands -join "`n")"
+            return
+        }
+        $choices = [System.Management.Automation.Host.ChoiceDescription[]]@(
+            (New-Object System.Management.Automation.Host.ChoiceDescription '&Update now', 'Run winget for the outdated tools, then stop so you can restart with the new versions')
+            (New-Object System.Management.Automation.Host.ChoiceDescription 'Show &commands', 'Print the winget commands to copy and run yourself, then stop')
+            (New-Object System.Management.Automation.Host.ChoiceDescription '&Skip today', 'Continue with the current versions and stop asking until tomorrow')
+            (New-Object System.Management.Automation.Host.ChoiceDescription 'C&ancel', 'Stop this operation (asked again next run)')
+        )
+        $Action = @('Update', 'Commands', 'Skip', 'Cancel')[$Host.UI.PromptForChoice('Tool updates', 'How do you want to proceed?', $choices, 2)]
+    }
+
+    switch ($Action) {
+        'Skip' {
+            $state = Read-UpdateState
+            $state.PromptedOn = $today
+            Save-UpdateState $state
+        }
+        'Commands' {
+            Write-Host "Run these, then start a new PowerShell session and re-run:" -ForegroundColor Green
+            $commands | ForEach-Object { Write-Host "  $_" -ForegroundColor Green }
+            throw "Stopped so the tools can be updated"
+        }
+        'Update' {
+            foreach ($command in $commands) {
+                Write-Host "[COMMAND] $command" -ForegroundColor Green
+                Invoke-Expression $command
+                if ($LASTEXITCODE -ne 0) { Write-Warning "winget exited with code $LASTEXITCODE" }
+            }
+            # winget installs some of these as portable packages in a new folder, leaving your Set-Alias lines pointing at the old exe
+            foreach ($tool in $outdated) {
+                $roots = "$env:LOCALAPPDATA\Microsoft\WinGet\Packages", "$env:ProgramFiles\WinGet\Packages"
+                $newExe = $roots | Where-Object { Test-Path $_ } | ForEach-Object {
+                    Get-ChildItem $_ -Directory -Filter "$($tool.WingetId)_*" | ForEach-Object {
+                        Get-ChildItem $_.FullName -Recurse -Filter $tool.Exe
+                    }
+                } | Select-Object -First 1
+                if ($newExe -and $newExe.FullName -ne $tool.Path) {
+                    Write-Host "$($tool.Name) installed to a new location. Update your profile alias:" -ForegroundColor Yellow
+                    Write-Host "  Set-Alias $($tool.Command) '$($newExe.FullName)'" -ForegroundColor Yellow
+                }
+            }
+            throw "Tools updated - start a new PowerShell session and re-run"
+        }
+        'Cancel' { throw "Cancelled" }
+    }
+}
+#endregion
+
 Export-ModuleMember -Function Invoke-MakeMkv
 Export-ModuleMember -Function Invoke-Handbrake
+Export-ModuleMember -Function Get-VideoToolStatus
+Export-ModuleMember -Function Confirm-VideoToolUpdate
