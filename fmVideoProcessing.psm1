@@ -1,9 +1,8 @@
 #region Prerequisites
 <#
-Set-Alias mediainfo 'C:\Program Files\MediaInfo\CLI\MediaInfo.exe'
-Set-Alias makemkvcon64 'C:\Program Files (x86)\MakeMKV\makemkvcon64.exe'
-Set-Alias makemkvcon 'C:\Program Files (x86)\MakeMKV\makemkvcon.exe'
-Set-Alias HandBrakeCLI 'C:\Program Files\HandBrake\CLI\HandBrakeCLI.exe'
+Every tool is called by name and must be on PATH (no aliases). See $script:VideoTools for the list.
+Get-VideoToolStatus shows what's installed; Confirm-VideoToolUpdate -Force -Action Update installs/upgrades
+everything (winget, plus seconv from Subtitle Edit's GitHub releases) and adds install folders to the user PATH.
 #>
 #endregion
 
@@ -188,7 +187,8 @@ function Invoke-Handbrake {
         [string[]]$SubtitleLang,
         [int]$MinLengthMins,
         [int]$MaxLengthMins,
-        [switch]$SkipUpdateCheck
+        [switch]$SkipUpdateCheck,
+        [switch]$SkipOcrSubtitles    # don't add SRT copies of English PGS subtitles (see Add-OcrSubtitle)
     )
 
     if (!$SkipUpdateCheck) { Confirm-VideoToolUpdate }
@@ -322,24 +322,424 @@ function Invoke-Handbrake {
                 Write-Host "COMMAND: HandBrakeCLI $handbrakeArgs" -ForegroundColor Green
                 if ($PSCmdlet.ShouldProcess("$handbrakeArgs", "HandBrakeCli")) {
                     & HandBrakeCLI $handbrakeArgs
+                    if ($LASTEXITCODE -eq 0) { Copy-SubtitleFlag -Source $_.FullName -Output $fullDestinationPath }
+                    if ($LASTEXITCODE -eq 0 -and !$SkipOcrSubtitles) {
+                        Add-OcrSubtitle $fullDestinationPath
+                    }
                 }
             }
         }
     Write-Host "Processed $($filesToProcess.Count) files" -ForegroundColor Blue
 }
 
+function Copy-SubtitleFlag {
+    # HandBrake drops the forced/default flags and names of subtitle tracks it passes through, so a forced track
+    # (e.g. alien-language dialogue) would no longer show automatically. Copies them back from the source by position.
+    param([string]$Source, [string]$Output)
+    $s = @((& mkvmerge -J $Source | ConvertFrom-Json).tracks | Where-Object type -eq 'subtitles')
+    $o = @((& mkvmerge -J $Output | ConvertFrom-Json).tracks | Where-Object type -eq 'subtitles')
+    if (!$s -or $s.Count -ne $o.Count) {
+        if ($s) { Write-Warning "Subtitle flags not copied: $($o.Count) subtitle tracks in output vs $($s.Count) in source" }
+        return
+    }
+    $editArgs = @()
+    for ($i = 0; $i -lt $s.Count; $i++) {
+        $p = $s[$i].properties
+        $editArgs += '--edit', "track:s$($i + 1)", '--set', "flag-forced=$([int][bool]$p.forced_track)", '--set', "flag-default=$([int][bool]$p.default_track)"
+        if ($p.track_name) { $editArgs += '--set', "name=$($p.track_name)" }
+    }
+    $log = & mkvpropedit $Output @editArgs 2>&1
+    if ($LASTEXITCODE -ge 2) { Write-Warning "mkvpropedit failed: $($log | Select-Object -Last 2)" }
+    $global:LASTEXITCODE = 0
+}
+
+#region OCR subtitles
+# Fixes left over after Subtitle Edit's OCR-fix rules: nOCR misreads seen on Blu-ray subtitle fonts.
+# Applied in order; English only.
+$script:OcrTextFixes = [ordered]@{
+    "(?<=[A-Za-z])! (?=(s|m|t|ll|re|ve|d)\b)" = "'"    # I! m -> I'm   (apostrophe read as '!')
+    '\*\*'                                     = '--'   # you** -> you--
+    '(?<=\w)\*(?=\w)'                          = '-'    # now*legendary -> now-legendary
+    '(?m)^(<i>)?\*'                            = '$1-'  # *He's passed on -> -He's passed on (dialog dash)
+    '\blt\b'                                   = 'It'
+    '\blf\b'                                   = 'If'
+    '\bln\b'                                   = 'In'
+    '\bls\b'                                   = 'Is'
+    'ï'                                        = 'i'
+}
+$script:OcrFceRules = 'FixCommonOcrErrors,FixAloneLowercaseIToUppercaseI,FixUppercaseIInsideWords,FixMisreadQuotes,FixDoubleApostrophes,FixMissingSpaces,FixUnneededSpaces,FixInvalidItalicTags'
+
+# AI proofreading of OCR'd subtitles (headless Claude Code). Corrections are validated before they're applied:
+# same line breaks/italics/music notes, and only small edits (OCR misreads, not rewrites).
+$script:SubtitleReviewBatchSize = 300
+$script:SubtitleReviewSchema = '{"type":"object","properties":{"corrections":{"type":"array","items":{"type":"object","properties":{"id":{"type":"integer"},"original":{"type":"string"},"text":{"type":"string"},"reason":{"type":"string"}},"required":["id","original","text","reason"]}}},"required":["corrections"]}'
+$script:SubtitleReviewPrompt = @'
+You are proofreading English movie subtitles that were produced by OCR from Blu-ray subtitle images.
+Stdin is a JSON array of consecutive cues: {"id": n, "text": "..."}. "\n" separates the lines shown on
+screen, <i>...</i> marks italics and ♪ marks song lyrics.
+
+Fix ONLY clear OCR misreads, for example:
+- wrong look-alike characters: l/I/1/|, rn/m, cl/d, vv/w, 0/O, 5/S, ii/ü
+- a period that should be a comma (or the reverse), e.g. "Well. we went" -> "Well, we went". A period
+  followed by a lowercase word inside a cue is almost always a misread comma.
+- broken or misplaced apostrophes and quote marks, stray symbols, wrong spacing, words wrongly split or joined
+
+Do NOT change anything else: wording, grammar, slang, dialect, deliberate misspellings, names, lyrics,
+profanity, capitalization style, or punctuation that is plausible as written. Keep every "\n", <i>, </i>
+and ♪ exactly as they are. Use neighbouring cues for context. If you are not sure a change is an OCR
+fix, leave the cue alone. Most cues need no change.
+
+A cue that starts in lowercase often continues the previous cue's sentence; leave it lowercase.
+
+Return only the cues you changed, each with its id, its original text copied exactly, its full corrected
+text and a short reason. If you consider a cue and decide to leave it alone, don't include it.
+'@
+
+function Get-SrtCue([string]$Text) {
+    foreach ($m in [regex]::Matches($Text, '(?ms)^(\d+)\r?\n(\d\d:\d\d:\d\d[,.]\d{3} --> [^\r\n]+)\r?\n(.*?)(?=\r?\n\r?\n|\r?\n?\z)')) {
+        [pscustomobject]@{ Id = [int]$m.Groups[1].Value; Timing = $m.Groups[2].Value; Text = $m.Groups[3].Value -replace '\r\n', "`n" }
+    }
+}
+
+function Get-EditDistance([string]$A, [string]$B) {
+    $prev = 0..$B.Length
+    for ($i = 1; $i -le $A.Length; $i++) {
+        $cur = @($i) + (, 0 * $B.Length)
+        for ($j = 1; $j -le $B.Length; $j++) {
+            $cost = [int]($A[$i - 1] -cne $B[$j - 1])
+            $cur[$j] = [Math]::Min([Math]::Min($cur[$j - 1] + 1, $prev[$j] + 1), $prev[$j - 1] + $cost)
+        }
+        $prev = $cur
+    }
+    $prev[$B.Length]
+}
+
+<#
+.SYNOPSIS
+Proofreads an OCR'd SRT file with Claude Code (headless) and fixes clear OCR misreads in place.
+.DESCRIPTION
+Sends the cues in batches to `claude -p` (no tools) and applies the returned corrections only if they keep the
+cue's line breaks, italics and music notes and change just a few characters. Timings are never touched.
+Applied and rejected corrections are returned (and written to -LogPath, if given).
+.EXAMPLE
+Invoke-SubtitleReview '.\Movie.en.srt' -LogPath '.\Movie.subtitle-review.txt'
+#>
+function Invoke-SubtitleReview {
+    [cmdletbinding(SupportsShouldProcess = $true)]
+    param(
+        [parameter(Mandatory, Position = 0)]
+        [string]$Path,
+        [string]$Model = 'sonnet',
+        [string]$LogPath
+    )
+    if (!(Get-Command claude -CommandType Application -ErrorAction SilentlyContinue)) {
+        Write-Warning "Claude Code ('claude') isn't on PATH; skipping subtitle review"
+        return
+    }
+    $cues = @(Get-SrtCue (Get-Content -LiteralPath $Path -Raw -Encoding utf8))
+    if (!$cues) { Write-Warning "No cues found in '$Path'"; return }
+
+    $batches = for ($i = 0; $i -lt $cues.Count; $i += $script:SubtitleReviewBatchSize) {
+        , @($cues[$i..([Math]::Min($i + $script:SubtitleReviewBatchSize, $cues.Count) - 1)] | ForEach-Object { @{ id = $_.Id; text = $_.Text } })
+    }
+    Write-Host "Reviewing $($cues.Count) subtitles with Claude ($Model, $(@($batches).Count) batches)" -ForegroundColor Blue
+
+    $prompt = $script:SubtitleReviewPrompt; $schema = $script:SubtitleReviewSchema
+    $runDir = Join-Path $env:TEMP 'fmVideoProcessing\review'   # neutral working folder (no project CLAUDE.md)
+    New-Item -ItemType Directory -Path $runDir -Force | Out-Null
+    $results = $batches | ForEach-Object -ThrottleLimit 4 -Parallel {
+        Set-Location $using:runDir
+        $raw = ($_ | ConvertTo-Json -Compress) | claude -p $using:prompt --model $using:Model --tools "" --output-format json `
+            --json-schema $using:schema --no-session-persistence --setting-sources "" 2>&1
+        try { $r = ($raw -join "`n") | ConvertFrom-Json } catch { $r = $null }
+        if (!$r -or $r.is_error -or !$r.structured_output) { [pscustomobject]@{ Error = "$($raw | Select-Object -Last 1)"; Corrections = @() } }
+        else { [pscustomobject]@{ Error = $null; Corrections = @($r.structured_output.corrections) } }
+    }
+    foreach ($e in $results | Where-Object Error) { Write-Warning "A review batch failed: $($e.Error)" }
+
+    $byId = @{}; foreach ($c in $cues) { $byId[$c.Id] = $c }
+    $count = { param($s, $p) ([regex]::Matches($s, [regex]::Escape($p))).Count }
+    $byText = $cues | Group-Object Text -CaseSensitive -AsHashTable
+    $changes = foreach ($fix in $results.Corrections) {
+        # The id can drift by a cue or two; the echoed original text is authoritative
+        $original = ($fix.original -replace '\r\n', "`n").Trim()
+        $new = ($fix.text -replace '\r\n', "`n").Trim()
+        $cue = $byId[[int]$fix.id]
+        if (!$cue -or $cue.Text -cne $original) {
+            $match = @(if ($byText.ContainsKey($original)) { $byText[$original] })
+            if ($match.Count -eq 1) { $cue = $match[0] }
+            else {
+                # Sometimes only the corrected line of a two-line cue comes back: replace just that line
+                $near = @($cues | Where-Object { [Math]::Abs($_.Id - [int]$fix.id) -le 5 -and ($_.Text -split "`n") -ccontains $original })
+                $cue = if ($near.Count -eq 1) { $near[0] } else { $null }
+                if ($cue) { $new = ($cue.Text -split "`n" | ForEach-Object { if ($_ -ceq $original) { $new } else { $_ } }) -join "`n" }
+            }
+        }
+        if (!$cue) { [pscustomobject]@{ Id = [int]$fix.id; Timing = ''; Old = $original; New = $new; Reason = $fix.reason; Applied = $false; Rejected = 'no matching cue' }; continue }
+        if ($new -ceq $cue.Text) { continue }
+        $limit = [Math]::Max(4, [int]($cue.Text.Length * 0.2))
+        # Case and spacing fixes don't count: some disc fonts make OCR mix up o/O, s/S, c/C, u/U, v/V, w/W and
+        # drop spaces throughout ("cOmmander sOnak", "traVelpodisnoW"), and fixing those is safe
+        $squash = { param($s) ($s.ToLowerInvariant() -replace '\s', '') }
+        $distance = Get-EditDistance (& $squash $cue.Text) (& $squash $new)
+        $problem = if ((& $count $new "`n") -ne (& $count $cue.Text "`n")) { 'changes line breaks' }
+        elseif ((& $count $new '<i>') -ne (& $count $cue.Text '<i>') -or (& $count $new '</i>') -ne (& $count $cue.Text '</i>')) { 'changes italics' }
+        elseif ((& $count $new '♪') -ne (& $count $cue.Text '♪')) { 'changes music notes' }
+        elseif ($distance -gt $limit) { "too big an edit ($distance characters)" }
+        [pscustomobject]@{ Id = $cue.Id; Timing = $cue.Timing; Old = $cue.Text; New = $new; Reason = $fix.reason; Applied = !$problem; Rejected = $problem }
+    }
+    $changes = @($changes | Sort-Object Id)
+    $applied = @($changes | Where-Object Applied)
+
+    if ($applied -and $PSCmdlet.ShouldProcess($Path, "Apply $($applied.Count) subtitle corrections")) {
+        foreach ($c in $applied) { $byId[$c.Id].Text = $c.New }
+        $srt = ($cues | ForEach-Object { "$($_.Id)`r`n$($_.Timing)`r`n$($_.Text -replace "`n", "`r`n")`r`n" }) -join "`r`n"
+        Set-Content -LiteralPath $Path $srt -Encoding utf8 -NoNewline
+    }
+    if ($LogPath) {
+        $log = @("Subtitle review of $($cues.Count) cues by Claude ($Model): $($applied.Count) corrected, $($changes.Count - $applied.Count) rejected", '')
+        foreach ($c in $changes) {
+            $log += "#$($c.Id)  $($c.Timing)  $(if ($c.Applied) { $c.Reason } else { "REJECTED ($($c.Rejected)): $($c.Reason)" })"
+            $log += ($c.Old -split "`n" | ForEach-Object { "  - $_" }) + ($c.New -split "`n" | ForEach-Object { "  + $_" }) + ''
+        }
+        Add-Content -LiteralPath $LogPath $log -Encoding utf8
+    }
+    Write-Host "  $($applied.Count) corrections applied, $($changes.Count - $applied.Count) rejected" -ForegroundColor Blue
+    $changes
+}
+
+<#
+.SYNOPSIS
+OCRs English PGS (image) subtitles to SRT and adds them to the MKV, so clients that can't draw PGS
+(e.g. Plex on Xbox, which otherwise burns them in and forces a 4K transcode) can show subtitles.
+.DESCRIPTION
+For each MKV: extracts the English PGS tracks (mkvextract), OCRs them with Subtitle Edit's nOCR engine
+(seconv), applies OCR error fixes, proofreads the result with Claude Code (Invoke-SubtitleReview; skip with
+-SkipReview, changes logged to '<name>.subtitle-review.txt' next to the MKV), then remuxes (mkvmerge) with the SRT tracks placed ahead of the original
+subtitles and the first non-forced SRT set as default. Original PGS tracks are kept. Files that already have an
+English text subtitle are skipped unless -Force. Files on network paths are processed in -WorkDirectory and
+copied back, since mkvextract/mkvmerge read slowly over SMB.
+.EXAMPLE
+Add-OcrSubtitle '\\plex-svr\Media\Video\Movies\This is Spinal Tap (1984)' -Recurse
+.EXAMPLE
+Get-ChildItem *.mkv | Add-OcrSubtitle -WhatIf
+#>
+function Add-OcrSubtitle {
+    [cmdletbinding(SupportsShouldProcess = $true)]
+    param(
+        [parameter(Mandatory, Position = 0, ValueFromPipeline, ValueFromPipelineByPropertyName)]
+        [Alias('FullName')]
+        [string[]]$Path,
+        [switch]$Recurse,
+        [string]$WorkDirectory = (Join-Path $env:TEMP 'fmVideoProcessing\ocr'),
+        [switch]$Force,
+        # Skip proofreading the OCR output with Claude Code (Invoke-SubtitleReview)
+        [switch]$SkipReview,
+        [string]$ReviewModel = 'sonnet'
+    )
+    begin {
+        $ocrDb = Join-Path $env:APPDATA 'Subtitle Edit\Ocr\Latin.nocr'
+        $dictionaries = Join-Path $env:APPDATA 'Subtitle Edit\Dictionaries'
+        $ocrArgs = if (Test-Path $ocrDb) { "--ocr-engine:nocr", "--ocr-db:$ocrDb" }
+        else {
+            Write-Warning "nOCR database not found ($ocrDb; run Subtitle Edit once to create it). Using Tesseract, which loses italics and music notes."
+            "--ocr-engine:tesseract", "--ocr-language:eng"
+        }
+        $fceArgs = if (Test-Path $dictionaries) {
+            "--fix-common-errors-rules:$script:OcrFceRules", "--fce-language:en", "--dictionary-folder:$dictionaries"
+        }
+        else { Write-Warning "Subtitle Edit dictionaries not found ($dictionaries); skipping OCR error fixes" }
+    }
+    process {
+        $files = foreach ($p in $Path) {
+            if (Test-Path -LiteralPath $p -PathType Container) { Get-ChildItem -LiteralPath $p -Filter *.mkv -File -Recurse:$Recurse }
+            else { Get-Item -LiteralPath $p }
+        }
+        foreach ($file in $files) {
+            Write-Host "Inspecting '$($file.FullName)'" -ForegroundColor Blue
+            $info = mkvmerge -J $file.FullName | ConvertFrom-Json
+            if ($LASTEXITCODE -ge 2) { Write-Warning "mkvmerge can't read '$($file.FullName)': $($info.errors)"; continue }
+
+            $subs = @($info.tracks | Where-Object type -eq 'subtitles')
+            $english = @($subs | Where-Object { $_.properties.language -in 'eng', 'en' -or $_.properties.language_ietf -like 'en*' })
+            # a forced-only text track (foreign dialogue) doesn't count: the full subtitles still need converting
+            $englishText = @($english | Where-Object { $_.properties.codec_id -like 'S_TEXT/*' -and !$_.properties.forced_track })
+            $englishPgs = @($english | Where-Object { $_.properties.codec_id -eq 'S_HDMV/PGS' })
+            if (!$englishPgs) { Write-Host "No English PGS subtitles - skipping" -ForegroundColor Blue; continue }
+            if ($englishText -and !$Force) { Write-Host "Already has English text subtitles - skipping (use -Force to add anyway)" -ForegroundColor Blue; continue }
+            if (!$PSCmdlet.ShouldProcess($file.FullName, "OCR $($englishPgs.Count) English PGS track(s) to SRT and remux")) { continue }
+
+            $work = Join-Path $WorkDirectory ([guid]::NewGuid().ToString('n').Substring(0, 8))
+            New-Item -ItemType Directory -Path $work -Force | Out-Null
+            try {
+                # mkvextract/mkvmerge read slowly over SMB, so work on a local copy of network files
+                $isNetwork = $file.FullName -like '\\*' -or ((Get-PSDrive $file.PSDrive.Name -ErrorAction SilentlyContinue).DisplayRoot -like '\\*')
+                $source = $file.FullName
+                if ($isNetwork) {
+                    Write-Host "Copying to local work folder" -ForegroundColor Blue
+                    $source = Join-Path $work $file.Name
+                    Copy-Item -LiteralPath $file.FullName -Destination $source
+                }
+
+                $reviewLog = Join-Path $work 'subtitle-review.txt'
+                $extract = @(foreach ($track in $englishPgs) { "$($track.id):$(Join-Path $work "track$($track.id).sup")" })
+                $log = mkvextract $source tracks @extract 2>&1
+                if ($LASTEXITCODE -ge 2) { throw "mkvextract failed ($LASTEXITCODE): $($log | Select-Object -Last 3)" }
+
+                $srts = foreach ($track in $englishPgs) {
+                    $out = Join-Path $work "ocr$($track.id)"
+                    Write-Host "OCR track $($track.id) $($track.properties.track_name)" -ForegroundColor Blue
+                    seconv (Join-Path $work "track$($track.id).sup") subrip @ocrArgs @fceArgs "--output-folder:$out" --overwrite | Out-Null
+                    $srt = Get-ChildItem $out -Filter *.srt -ErrorAction SilentlyContinue | Select-Object -First 1
+                    if (!$srt) { Write-Warning "OCR produced nothing for track $($track.id)"; continue }
+
+                    $text = Get-Content $srt.FullName -Raw -Encoding utf8
+                    foreach ($pattern in $script:OcrTextFixes.Keys) { $text = [regex]::Replace($text, $pattern, $script:OcrTextFixes[$pattern]) }
+                    Set-Content $srt.FullName $text -Encoding utf8 -NoNewline
+                    $cues = ([regex]::Matches($text, '(?m)^\d+\r?\n\d\d:\d\d')).Count
+                    if ($cues -eq 0) { Write-Warning "No subtitles recognised in track $($track.id)"; continue }
+                    Write-Host "  $cues subtitles" -ForegroundColor Blue
+                    if (!$SkipReview) {
+                        Add-Content $reviewLog "== Track $($track.id) $($track.properties.track_name)" -Encoding utf8
+                        Invoke-SubtitleReview $srt.FullName -Model $ReviewModel -LogPath $reviewLog -WhatIf:$false | Out-Null
+                    }
+                    [pscustomobject]@{ Track = $track; Path = $srt.FullName }
+                }
+                if (!$srts) { continue }
+
+                # Remux: originals (existing subtitles no longer default), then the SRTs, ordered ahead of the old subtitles
+                $output = Join-Path $work "$($file.BaseName).ocr.mkv"
+                $mergeArgs = @('-o', $output)
+                foreach ($sub in $subs) { $mergeArgs += '--default-track-flag', "$($sub.id):0" }
+                $mergeArgs += $source
+                $defaultSet = $false
+                foreach ($srt in $srts) {
+                    $forced = [bool]$srt.Track.properties.forced_track
+                    $isDefault = !$forced -and !$defaultSet
+                    if ($isDefault) { $defaultSet = $true }
+                    $name = if ($srt.Track.properties.track_name) { "$($srt.Track.properties.track_name) (SRT)" } else { 'English (SRT)' }
+                    $mergeArgs += '--language', '0:eng', '--track-name', "0:$name", '--sub-charset', '0:UTF-8',
+                        '--default-track-flag', "0:$([int]$isDefault)", '--forced-display-flag', "0:$([int]$forced)", $srt.Path
+                }
+                $order = @($info.tracks | Where-Object type -ne 'subtitles' | ForEach-Object { "0:$($_.id)" })
+                $order += 1..$srts.Count | ForEach-Object { "$($_):0" }
+                $order += $subs | ForEach-Object { "0:$($_.id)" }
+                $mergeArgs += '--track-order', ($order -join ',')
+
+                $log = mkvmerge @mergeArgs 2>&1
+                if ($LASTEXITCODE -ge 2) { throw "mkvmerge failed ($LASTEXITCODE): $($log | Select-String 'Error' | Select-Object -First 3)" }
+                $newTracks = @((mkvmerge -J $output | ConvertFrom-Json).tracks).Count
+                if ($newTracks -ne $info.tracks.Count + @($srts).Count) { throw "Remuxed file has $newTracks tracks, expected $($info.tracks.Count + @($srts).Count)" }
+
+                Write-Host "Replacing original with remuxed file" -ForegroundColor Blue
+                Copy-Item -LiteralPath $output -Destination $file.FullName -Force
+                if (Test-Path $reviewLog) {
+                    Copy-Item -LiteralPath $reviewLog -Destination (Join-Path $file.DirectoryName "$($file.BaseName).subtitle-review.txt") -Force
+                }
+                Write-Host "Added $(@($srts).Count) SRT track(s) to '$($file.Name)'" -ForegroundColor Green
+            }
+            catch { Write-Warning "OCR subtitles failed for '$($file.FullName)': $_" }
+            finally { Remove-Item -LiteralPath $work -Recurse -Force -ErrorAction SilentlyContinue }
+        }
+    }
+}
+#endregion
+
 #region Tool update checks
-# Tools this module shells out to. WingetId is used to look up the latest release.
+# Tools this module shells out to (plus ffmpeg, kept on the same update path for ad-hoc use).
+# Source 'winget': Id is the winget package id. Source 'github': Id is owner/repo and Asset the release zip,
+# unpacked into InstallDir. PathDir is the folder that must be on PATH when the installer doesn't add it.
+# VersionArgs is used for exes without a version resource.
 $script:VideoTools = @(
-    [pscustomobject]@{ Name = 'MakeMKV';      Command = 'makemkvcon64'; WingetId = 'GuinpinSoft.MakeMKV';      Exe = 'makemkvcon64.exe' }
-    [pscustomobject]@{ Name = 'HandBrakeCLI'; Command = 'HandBrakeCLI'; WingetId = 'HandBrake.HandBrake.CLI'; Exe = 'HandBrakeCLI.exe' }
-    [pscustomobject]@{ Name = 'MediaInfo';    Command = 'mediainfo';    WingetId = 'MediaArea.MediaInfo';     Exe = 'MediaInfo.exe' }
+    [pscustomobject]@{ Name = 'MakeMKV';      Command = 'makemkvcon64'; Source = 'winget'; Id = 'GuinpinSoft.MakeMKV';       VersionArgs = $null;       PathDir = "${env:ProgramFiles(x86)}\MakeMKV" }
+    [pscustomobject]@{ Name = 'HandBrakeCLI'; Command = 'HandBrakeCLI'; Source = 'winget'; Id = 'HandBrake.HandBrake.CLI';   VersionArgs = '--version'; PathDir = $null }
+    [pscustomobject]@{ Name = 'MediaInfo';    Command = 'mediainfo';    Source = 'winget'; Id = 'MediaArea.MediaInfo';       VersionArgs = $null;       PathDir = $null }
+    [pscustomobject]@{ Name = 'MKVToolNix';   Command = 'mkvmerge';     Source = 'winget'; Id = 'MoritzBunkus.MKVToolNix';   VersionArgs = $null;       PathDir = "$env:ProgramFiles\MKVToolNix" }
+    [pscustomobject]@{ Name = 'Tesseract';    Command = 'tesseract';    Source = 'winget'; Id = 'UB-Mannheim.TesseractOCR';  VersionArgs = '--version'; PathDir = "$env:ProgramFiles\Tesseract-OCR" }
+    [pscustomobject]@{ Name = 'SeConv';       Command = 'seconv';       Source = 'github'; Id = 'SubtitleEdit/subtitleedit'; VersionArgs = $null;       PathDir = "$env:LOCALAPPDATA\Programs\SeConv"; Asset = 'SeConv-Windows-x64.zip' }
+    [pscustomobject]@{ Name = 'FFmpeg';       Command = 'ffmpeg';       Source = 'winget'; Id = 'Gyan.FFmpeg';               VersionArgs = '-version';  PathDir = $null }
 )
 $script:UpdateStatePath = Join-Path $env:LOCALAPPDATA 'fmVideoProcessing\updatecheck.json'
 
+# Adds a folder to the user PATH (persisted) and to this session's PATH
+function Add-UserPathEntry {
+    param([string]$Directory)
+    $user = @([Environment]::GetEnvironmentVariable('Path', 'User') -split ';' | Where-Object { $_ })
+    if ($Directory -notin $user) {
+        [Environment]::SetEnvironmentVariable('Path', (($user + $Directory) -join ';'), 'User')
+        Write-Host "Added to user PATH: $Directory" -ForegroundColor Yellow
+    }
+    if ($Directory -notin ($env:Path -split ';')) { $env:Path = "$env:Path;$Directory" }
+}
+
+function Get-LatestToolVersion {
+    param($Tool)
+    if ($Tool.Source -eq 'github') {
+        (Invoke-RestMethod "https://api.github.com/repos/$($Tool.Id)/releases/latest" -ErrorAction Stop).tag_name
+    }
+    else {
+        $line = winget show --id $Tool.Id --exact --source winget --accept-source-agreements 2>$null |
+            Select-String '^Version:\s*(.+)$' | Select-Object -First 1
+        if ($line) { $line.Matches[0].Groups[1].Value.Trim() }
+    }
+}
+
+<#
+.SYNOPSIS
+Installs or upgrades a tool used by this module, then makes sure its command resolves on PATH.
+.EXAMPLE
+Install-VideoTool SeConv
+.EXAMPLE
+Install-VideoTool *    # everything
+#>
+function Install-VideoTool {
+    [cmdletbinding()]
+    param(
+        [parameter(Mandatory, Position = 0, ValueFromPipelineByPropertyName)]
+        [string[]]$Name
+    )
+    process {
+        foreach ($tool in $script:VideoTools | Where-Object { $toolName = $_.Name; $Name | Where-Object { $toolName -like $_ } }) {
+            Install-VideoToolCore $tool
+        }
+    }
+}
+
+function Install-VideoToolCore {
+    param($Tool)
+    if ($Tool.Source -eq 'github') {
+        $release = Invoke-RestMethod "https://api.github.com/repos/$($Tool.Id)/releases/latest" -ErrorAction Stop
+        $asset = $release.assets | Where-Object { $_.name -eq $Tool.Asset } | Select-Object -First 1
+        if (!$asset) { throw "$($Tool.Asset) not found in $($Tool.Id) release $($release.tag_name)" }
+        $zip = Join-Path $env:TEMP $asset.name
+        Write-Host "[DOWNLOAD] $($asset.browser_download_url)" -ForegroundColor Green
+        Invoke-WebRequest $asset.browser_download_url -OutFile $zip
+        New-Item -ItemType Directory -Path $Tool.PathDir -Force | Out-Null
+        Expand-Archive $zip -DestinationPath $Tool.PathDir -Force
+        Remove-Item $zip
+    }
+    else {
+        $command = "winget install --id $($Tool.Id) --exact --source winget --accept-package-agreements --accept-source-agreements"
+        Write-Host "[COMMAND] $command" -ForegroundColor Green
+        Invoke-Expression $command
+        if ($LASTEXITCODE -eq -1978335189) { Write-Host "$($Tool.Name) already up to date per winget" -ForegroundColor Yellow }
+        elseif ($LASTEXITCODE -ne 0) { Write-Warning "winget exited with code $LASTEXITCODE" }
+    }
+    if (!(Get-Command $Tool.Command -CommandType Application -ErrorAction SilentlyContinue)) {
+        if ($Tool.PathDir -and (Test-Path (Join-Path $Tool.PathDir "$($Tool.Command).exe"))) {
+            Add-UserPathEntry $Tool.PathDir
+        }
+        else { Write-Warning "$($Tool.Command) still isn't on PATH after installing $($Tool.Name)" }
+    }
+}
+
 function ConvertTo-ToolVersion {
     param([string]$Text)
-    if ($Text -match '\d+(\.\d+){1,3}') { [version]$matches[0] }
+    if ($Text -match '\d+(\.\d+){1,3}') {
+        # Pad missing parts with 0 so 103.0 equals 103.0.0 ([version] treats a missing part as -1)
+        $v = [version]$matches[0]
+        [version]::new($v.Major, $v.Minor, [Math]::Max($v.Build, 0), [Math]::Max($v.Revision, 0))
+    }
 }
 
 # Dates are stored as yyyyMMdd because ConvertFrom-Json turns ISO-looking dates into DateTime
@@ -363,19 +763,23 @@ function Save-UpdateState {
     $State | ConvertTo-Json -Depth 4 | Set-Content $script:UpdateStatePath
 }
 
+# Path of the exe the command resolves to on PATH, following winget's Links symlinks
 function Get-ToolPath {
     param($Tool)
-    $cmd = Get-Command $Tool.Command -ErrorAction SilentlyContinue | Select-Object -First 1
+    $cmd = Get-Command $Tool.Command -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
     if ($cmd) {
-        if ($cmd.CommandType -eq 'Alias') { $cmd.ResolvedCommand.Source } else { $cmd.Source }
+        $item = Get-Item $cmd.Source
+        if ($item.LinkTarget) { $item.LinkTarget } else { $item.FullName }
     }
 }
 
 function Get-ToolInstalledVersion {
     param($Tool, [string]$Path)
-    if ($Tool.Name -eq 'HandBrakeCLI') {
-        # HandBrakeCLI.exe has no version resource, so read it from --version
-        ConvertTo-ToolVersion ("$(& $Path --version 2>&1 | Select-String 'HandBrake\s+\d' | Select-Object -First 1)")
+    if ($Tool.VersionArgs) {
+        # No version resource on these exes, so read the version line of their output
+        # (HandBrakeCLI prints hardware-encoder versions first, e.g. "nvenc: version 13.1")
+        $pattern = if ($Tool.Name -eq 'HandBrakeCLI') { 'HandBrake\s+\d' } else { '\d+\.\d+' }
+        ConvertTo-ToolVersion ("$(& $Path $Tool.VersionArgs 2>&1 | Select-String $pattern | Select-Object -First 1)")
     }
     else {
         ConvertTo-ToolVersion (Get-Item $Path).VersionInfo.ProductVersion
@@ -384,10 +788,11 @@ function Get-ToolInstalledVersion {
 
 <#
 .SYNOPSIS
-Compares the installed MakeMKV, HandBrakeCLI and MediaInfo against the latest winget releases.
+Compares the installed tools (on PATH) against their latest releases.
 .DESCRIPTION
-The installed version is read from the executable the module actually uses (the alias target).
-The latest versions come from winget and are cached for the rest of the day; -Refresh forces a new lookup.
+The installed version is read from the exe each command resolves to on PATH; Missing means it doesn't resolve.
+The latest versions come from winget (GitHub releases for seconv) and are cached for the rest of the day;
+-Refresh forces a new lookup.
 #>
 function Get-VideoToolStatus {
     [cmdletbinding()]
@@ -400,11 +805,10 @@ function Get-VideoToolStatus {
     if ($Refresh -or $state.CheckedOn -ne $today) {
         $latest = foreach ($tool in $script:VideoTools) {
             try {
-                $line = winget show --id $tool.WingetId --exact --source winget --accept-source-agreements 2>$null |
-                    Select-String '^Version:\s*(.+)$' | Select-Object -First 1
-                if ($line) { [pscustomobject]@{ Id = $tool.WingetId; Version = $line.Matches[0].Groups[1].Value.Trim() } }
+                $version = Get-LatestToolVersion $tool
+                if ($version) { [pscustomobject]@{ Id = $tool.Id; Version = $version } }
             }
-            catch { Write-Verbose "winget lookup failed for $($tool.WingetId): $_" }
+            catch { Write-Verbose "Latest-version lookup failed for $($tool.Id): $_" }
         }
         # Saved even when empty (winget missing / offline) so we don't retry on every run today
         $state.CheckedOn = $today
@@ -415,15 +819,16 @@ function Get-VideoToolStatus {
     foreach ($tool in $script:VideoTools) {
         $path = Get-ToolPath $tool
         $installed = if ($path) { Get-ToolInstalledVersion $tool $path }
-        $latestVersion = ConvertTo-ToolVersion (($state.Latest | Where-Object { $_.Id -eq $tool.WingetId }).Version)
+        $latestVersion = ConvertTo-ToolVersion (($state.Latest | Where-Object { $_.Id -eq $tool.Id }).Version)
         [pscustomobject]@{
             Name      = $tool.Name
             Command   = $tool.Command
-            WingetId  = $tool.WingetId
-            Exe       = $tool.Exe
+            Source    = $tool.Source
+            Id        = $tool.Id
             Path      = $path
             Installed = $installed
             Latest    = $latestVersion
+            Missing   = !$path
             Outdated  = [bool]($installed -and $latestVersion -and $installed -lt $latestVersion)
         }
     }
@@ -448,15 +853,17 @@ function Confirm-VideoToolUpdate {
     $today = Get-Date -Format 'yyyyMMdd'
     if (!$Force -and (Read-UpdateState).PromptedOn -eq $today) { return }
 
-    $outdated = @(Get-VideoToolStatus -Refresh:$Force | Where-Object { $_.Outdated })
+    $outdated = @(Get-VideoToolStatus -Refresh:$Force | Where-Object { $_.Outdated -or $_.Missing })
     if (!$outdated) { return }
 
-    Write-Host "Newer versions of tools used by this module are available:" -ForegroundColor Yellow
+    Write-Host "Tools used by this module need installing or updating:" -ForegroundColor Yellow
     foreach ($tool in $outdated) {
-        Write-Host ("  {0,-13} {1} -> {2}" -f $tool.Name, $tool.Installed, $tool.Latest) -ForegroundColor Yellow
+        $current = if ($tool.Missing) { 'not on PATH' } else { $tool.Installed }
+        Write-Host ("  {0,-13} {1} -> {2}" -f $tool.Name, $current, $tool.Latest) -ForegroundColor Yellow
     }
     $commands = $outdated | ForEach-Object {
-        "winget install --id $($_.WingetId) --exact --source winget --accept-package-agreements --accept-source-agreements"
+        if ($_.Source -eq 'github') { "Install-VideoTool $($_.Name)    # downloads the $($_.Id) GitHub release" }
+        else { "winget install --id $($_.Id) --exact --source winget --accept-package-agreements --accept-source-agreements" }
     }
 
     if ($Action -eq 'Prompt') {
@@ -485,27 +892,9 @@ function Confirm-VideoToolUpdate {
             throw "Stopped so the tools can be updated"
         }
         'Update' {
-            foreach ($command in $commands) {
-                Write-Host "[COMMAND] $command" -ForegroundColor Green
-                Invoke-Expression $command
-                if ($LASTEXITCODE -eq -1978335189) {
-                    # 0x8A15002B: winget sees nothing newer, so this shell's alias is likely pointing at an older copy
-                    Write-Host "Already up to date per winget. If it still shows as outdated, this session's alias points at an older copy." -ForegroundColor Yellow
-                }
-                elseif ($LASTEXITCODE -ne 0) { Write-Warning "winget exited with code $LASTEXITCODE" }
-            }
-            # winget installs some of these as portable packages in a new folder, leaving your Set-Alias lines pointing at the old exe
-            foreach ($tool in $outdated) {
-                $roots = "$env:LOCALAPPDATA\Microsoft\WinGet\Packages", "$env:ProgramFiles\WinGet\Packages"
-                $newExe = $roots | Where-Object { Test-Path $_ } | ForEach-Object {
-                    Get-ChildItem $_ -Directory -Filter "$($tool.WingetId)_*" | ForEach-Object {
-                        Get-ChildItem $_.FullName -Recurse -File -Filter $tool.Exe
-                    }
-                } | Select-Object -First 1
-                if ($newExe -and $newExe.FullName -ne $tool.Path) {
-                    Write-Host "$($tool.Name) installed to a new location. Update your profile alias:" -ForegroundColor Yellow
-                    Write-Host "  Set-Alias $($tool.Command) '$($newExe.FullName)'" -ForegroundColor Yellow
-                }
+            foreach ($status in $outdated) {
+                try { Install-VideoTool $status.Name }
+                catch { Write-Warning "Installing $($status.Name) failed: $_" }
             }
             throw "Tools updated - start a new PowerShell session and re-run"
         }
@@ -518,3 +907,6 @@ Export-ModuleMember -Function Invoke-MakeMkv
 Export-ModuleMember -Function Invoke-Handbrake
 Export-ModuleMember -Function Get-VideoToolStatus
 Export-ModuleMember -Function Confirm-VideoToolUpdate
+Export-ModuleMember -Function Install-VideoTool
+Export-ModuleMember -Function Add-OcrSubtitle
+Export-ModuleMember -Function Invoke-SubtitleReview
