@@ -344,8 +344,9 @@ function Invoke-Handbrake {
                     }
                 }
 
-                $videoFormat, $scanType, $bitDepth, $hdrFormat = ((mediainfo --Inform='Video;%Format%|%ScanType%|%BitDepth%|%HDR_Format%' $_.FullName) | Select-Object -First 1) -split '\|'
+                $videoFormat, $scanType, $bitDepth, $hdrFormat, $width = ((mediainfo --Inform='Video;%Format%|%ScanType%|%BitDepth%|%HDR_Format%|%Width%' $_.FullName) | Select-Object -First 1) -split '\|'
                 $isHighBitDepth = ([int]$bitDepth -gt 8) -or [bool]$hdrFormat
+                $isUhd = [int]$width -gt 1920
                 # MediaInfo reports no scan type for HEVC (UHD Blu-ray is progressive-only), so treat it as progressive.
                 # Otherwise only an explicit "Progressive" skips decomb; unknown/empty is treated as possibly interlaced.
                 $needsDecomb = -not ($scanType -eq 'Progressive' -or $videoFormat -eq 'HEVC')
@@ -370,8 +371,19 @@ function Invoke-Handbrake {
                 ### Video Options
                     # 10-bit encode for HDR / >8-bit sources so PQ gradients don't band; plain 8-bit x265 otherwise for device compatibility
                     $handbrakeArgs += "--encoder", $(if ($isHighBitDepth) { "x265_10bit" } else { "x265" })
-                    $handbrakeArgs += "--quality", "24.0"    # video quality (lower is better but larger file size)
+                    # video quality (lower is better but larger). RF 24 visibly smoothed film grain in side-by-side
+                    # tests on a TV (Lost in Translation: 1.3 Mbps); RF 20 stayed close to the Blu-ray at ~3.4 Mbps.
+                    $handbrakeArgs += "--quality", "20.0"
                     $handbrakeArgs += "--cfr"                # constant framerate
+                    # Matches the 4K encodes that play reliably in Plex on Xbox Series X (Level 5.1 Main tier,
+                    # 40 Mbps VBV cap, closed GOPs). Without these, HandBrake signalled High tier with a 130 Mbps VBV.
+                    # Dolby Vision is passed through (HandBrake's default); the Xbox plays the HDR10 base layer.
+                    $x265Opts = @("no-open-gop", "keyint=250", "min-keyint=23")
+                    if ($isUhd) {
+                        $handbrakeArgs += "--encoder-level", "5.1"
+                        $x265Opts += "high-tier=0", "vbv-maxrate=40000", "vbv-bufsize=40000"
+                    }
+                    $handbrakeArgs += "--encopts", ($x265Opts -join ':')
         
                 ### Audio Options
                     # All tracks kept; Atmos / 7.1 lossless passed through behind an AC3 5.1 default (see Get-HandbrakeAudioPlan)
@@ -438,6 +450,113 @@ function Copy-SubtitleFlag {
     $log = & mkvpropedit $Output @editArgs 2>&1
     if ($LASTEXITCODE -ge 2) { Write-Warning "mkvpropedit failed: $($log | Select-Object -Last 2)" }
     $global:LASTEXITCODE = 0
+}
+
+function Test-ReencodeOutput {
+    # Compares a re-encode with its source. Returns the problems found (empty = OK) and some stats.
+    param([string]$Source, [string]$Output, [int]$ExpectedAudio)
+    $problems = @()
+    if (!(Test-Path -LiteralPath $Output)) { return @{ Problems = @('output file missing') } }
+    $s = & mkvmerge -J $Source | ConvertFrom-Json
+    $o = & mkvmerge -J $Output | ConvertFrom-Json
+    if (!$o.tracks) { return @{ Problems = @('output unreadable by mkvmerge') } }
+    $sDur = [double]$s.container.properties.duration / 1e9
+    $oDur = [double]$o.container.properties.duration / 1e9
+    if ([math]::Abs($sDur - $oDur) -gt 3) { $problems += "duration $([math]::Round($oDur))s vs source $([math]::Round($sDur))s" }
+    $sv = @($s.tracks | Where-Object type -eq 'video')[0]; $ov = @($o.tracks | Where-Object type -eq 'video')[0]
+    if ("$($sv.properties.pixel_dimensions)" -ne "$($ov.properties.pixel_dimensions)") { $problems += "video $($ov.properties.pixel_dimensions) vs source $($sv.properties.pixel_dimensions)" }
+    $oa = @($o.tracks | Where-Object type -eq 'audio').Count
+    if ($ExpectedAudio -and $oa -ne $ExpectedAudio) { $problems += "$oa audio tracks, expected $ExpectedAudio" }
+    $ss = @($s.tracks | Where-Object type -eq 'subtitles').Count; $os = @($o.tracks | Where-Object type -eq 'subtitles').Count
+    if ($os -lt $ss) { $problems += "$os subtitle tracks vs $ss in source" }
+    # Chapters: compare start times, not counts. MakeMKV rips of branching discs can list every chapter twice
+    # (1 ms apart) and HandBrake merges those; it can also drop a last chapter that starts in the end credits.
+    $chapterTimes = {
+        param($path)
+        $tmp = [IO.Path]::GetTempFileName()
+        try {
+            & mkvextract $path chapters --simple $tmp 2>&1 | Out-Null
+            $times = @(Get-Content $tmp | Where-Object { $_ -match '^CHAPTER\d+=(.+)$' } | ForEach-Object { ([timespan]$Matches[1]).TotalSeconds } | Sort-Object)
+            $unique = @(); foreach ($t in $times) { if ($unique.Count -eq 0 -or $t - $unique[-1] -gt 1) { $unique += $t } }
+            , $unique
+        }
+        finally { Remove-Item $tmp -ErrorAction SilentlyContinue }
+    }
+    $sc = & $chapterTimes $Source
+    if ($sc.Count -gt 1) {
+        $oc = & $chapterTimes $Output
+        $missing = @($sc | Where-Object { $t = $_; @($oc | Where-Object { [math]::Abs($_ - $t) -le 1 }).Count -eq 0 })
+        $missingLast = $missing.Count -eq 1 -and $missing[0] -eq $sc[-1] -and $sDur - $missing[0] -lt 300
+        if ($missing -and !$missingLast) { $problems += "$($missing.Count) of $($sc.Count) chapters missing (first at $([timespan]::FromSeconds($missing[0]).ToString('hh\:mm\:ss')))" }
+    }
+    @{
+        Problems = $problems
+        SourceGB = [math]::Round((Get-Item -LiteralPath $Source).Length / 1GB, 2)
+        OutputGB = [math]::Round((Get-Item -LiteralPath $Output).Length / 1GB, 2)
+        Audio    = @($o.tracks | Where-Object type -eq 'audio' | ForEach-Object { "$($_.properties.language) $($_.codec) $($_.properties.audio_channels)ch$(if ($_.properties.default_track) { ' default' })" })
+        Subs     = @($o.tracks | Where-Object type -eq 'subtitles' | ForEach-Object { "$($_.properties.language) $($_.codec)$(if ($_.properties.default_track) { ' default' })" })
+    }
+}
+
+function Invoke-ReencodeQueue {
+    <#
+    Re-encodes a queue of movies with Invoke-Handbrake's settings (plus OCR'd SRT subtitles), resumably.
+    SourceRoot holds one folder per movie (named as in the library) with the movie's MKV in it. Each movie is
+    encoded into DestinationRoot\_inprogress\<movie>, checked against its source (duration, resolution,
+    audio/subtitle tracks, chapters), then moved to DestinationRoot\<movie> with a reencode.json record.
+    Re-running skips movies that are already done and restarts any that were interrupted.
+    Failed checks leave the output in _inprogress for inspection and move on to the next movie.
+    #>
+    [cmdletbinding(SupportsShouldProcess = $true)]
+    param(
+        [string]$SourceRoot = 'F:\tmp\reencode\source',
+        [string]$DestinationRoot = 'F:\tmp\reencode\done',
+        [int]$Limit,                    # stop after this many movies have been encoded in this run
+        [switch]$SkipOcrSubtitles,
+        [switch]$SkipUpdateCheck
+    )
+    if (!$SkipUpdateCheck) { Confirm-VideoToolUpdate }
+    $work = Join-Path $DestinationRoot '_inprogress'
+    $movies = @(Get-ChildItem -LiteralPath $SourceRoot -Directory | Sort-Object Name)
+    $results = @(); $count = 0
+    foreach ($movie in $movies) {
+        $doneDir = Join-Path $DestinationRoot $movie.Name
+        if (Test-Path -LiteralPath (Join-Path $doneDir 'reencode.json')) { Write-Host "Already done: $($movie.Name)" -ForegroundColor Blue; continue }
+        if ($Limit -and $count -ge $Limit) { Write-Host "Limit of $Limit reached" -ForegroundColor Blue; break }
+        $sources = @(Get-ChildItem -LiteralPath $movie.FullName -Filter *.mkv -File)
+        if (!$sources) { Write-Warning "No MKV in $($movie.FullName)"; continue }
+        if (!$PSCmdlet.ShouldProcess($movie.Name, 'Re-encode')) { continue }
+        $count++
+        $workDir = Join-Path $work $movie.Name
+        if (Test-Path -LiteralPath $workDir) { Remove-Item -LiteralPath $workDir -Recurse -Force }   # left over from an interrupted run
+        $started = Get-Date
+        Write-Host "=== [$count] $($movie.Name) - started $($started.ToString('HH:mm'))" -ForegroundColor Cyan
+        $plans = @{}; foreach ($src in $sources) { $plans[$src.Name] = Get-HandbrakeAudioPlan $src.FullName }
+        Invoke-Handbrake -SourceDirectory $movie.FullName -DestinationDirectory $work -SkipUpdateCheck -SkipOcrSubtitles:$SkipOcrSubtitles
+
+        $files = foreach ($src in $sources) {
+            $expected = if ($plans[$src.Name]) { @($plans[$src.Name].Tracks -split ',').Count } else { 0 }
+            $check = Test-ReencodeOutput -Source $src.FullName -Output (Join-Path $workDir $src.Name) -ExpectedAudio $expected
+            [pscustomobject]@{ File = $src.Name; SourceGB = $check.SourceGB; OutputGB = $check.OutputGB; Audio = $check.Audio; Subtitles = $check.Subs; Problems = $check.Problems }
+        }
+        $minutes = [math]::Round(((Get-Date) - $started).TotalMinutes)
+        $bad = @($files | Where-Object { $_.Problems })
+        if ($bad) {
+            $bad | ForEach-Object { Write-Warning "$($movie.Name) / $($_.File): $($_.Problems -join '; ')" }
+            Write-Warning "Left in $workDir for inspection"
+            $results += [pscustomobject]@{ Movie = $movie.Name; Status = 'FAILED'; SourceGB = ($files | Measure-Object SourceGB -Sum).Sum; OutputGB = ($files | Measure-Object OutputGB -Sum).Sum; Minutes = $minutes }
+            continue
+        }
+        if (Test-Path -LiteralPath $doneDir) { Remove-Item -LiteralPath $doneDir -Recurse -Force }
+        New-Item -ItemType Directory -Path $DestinationRoot -Force | Out-Null
+        Move-Item -LiteralPath $workDir -Destination $doneDir
+        [pscustomobject]@{ Movie = $movie.Name; Finished = (Get-Date).ToString('s'); Minutes = $minutes; Files = $files } |
+            ConvertTo-Json -Depth 4 | Set-Content -LiteralPath (Join-Path $doneDir 'reencode.json') -Encoding utf8
+        $src = ($files | Measure-Object SourceGB -Sum).Sum; $out = ($files | Measure-Object OutputGB -Sum).Sum
+        Write-Host "=== Done: $($movie.Name) - $src GB -> $out GB ($([math]::Round(100 * (1 - $out / $src)))% smaller) in $minutes min" -ForegroundColor Green
+        $results += [pscustomobject]@{ Movie = $movie.Name; Status = 'OK'; SourceGB = $src; OutputGB = $out; Minutes = $minutes }
+    }
+    $results
 }
 
 #region OCR subtitles
@@ -992,6 +1111,7 @@ function Confirm-VideoToolUpdate {
 
 Export-ModuleMember -Function Invoke-MakeMkv
 Export-ModuleMember -Function Invoke-Handbrake
+Export-ModuleMember -Function Invoke-ReencodeQueue
 Export-ModuleMember -Function Get-HandbrakeAudioPlan
 Export-ModuleMember -Function Get-VideoToolStatus
 Export-ModuleMember -Function Confirm-VideoToolUpdate

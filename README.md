@@ -43,3 +43,15 @@ A forced-only English text track (e.g. alien-language dialogue) doesn't count as
 - Atmos (TrueHD Atmos, or E-AC-3 named Atmos) and 7.1 lossless tracks are passed through unchanged, behind an AC3 5.1 version — or behind an existing AC3/E-AC-3 5.1 track in the same language, moved in front. The first track is the default, so Plex on Xbox (which converts TrueHD to AAC) plays AC3 5.1, while the full track stays available.
 - AC3, E-AC-3 and AAC are passed through; everything else (DTS, 5.1/2.0 lossless, ...) becomes AC3.
 - Tracks are named for what they now are (`Dolby Digital 5.1`, `TrueHD Atmos 7.1`); descriptive source names such as commentaries are kept.
+
+## Re-encoding existing rips
+
+Video is x265 at RF 20 (10-bit for HDR/>8-bit sources; never cropped). RF 24 visibly smoothed film grain in side-by-side tests on a TV; RF 20 stays close to the Blu-ray at a fraction of the size. 4K encodes are capped at Level 5.1 Main tier with a 40 Mbps VBV, which Plex on Xbox Series X plays reliably.
+
+`Invoke-ReencodeQueue` re-encodes every movie folder under a source folder (e.g. originals copied from the Plex server to a portable drive) into a destination folder:
+
+```powershell
+Invoke-ReencodeQueue -SourceRoot F:\tmp\reencode\source -DestinationRoot F:\tmp\reencode\done -SkipUpdateCheck
+```
+
+Each output is encoded into `_inprogress\<movie>`, checked against its source (duration, resolution, audio/subtitle track counts, chapter start times) and only then moved to `<movie>` with a `reencode.json` record. Finished movies are skipped, so an interrupted run can simply be restarted; failed ones stay in `_inprogress` for inspection. Use `-Limit` to process only the first few folders.
