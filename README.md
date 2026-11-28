@@ -36,6 +36,16 @@ The OCR output is then proofread by Claude Code running headless (`claude -p`, n
 
 A forced-only English text track (e.g. alien-language dialogue) doesn't count as existing English subtitles. HandBrake drops the forced/default flags and names of the subtitle tracks it copies, so `Invoke-Handbrake` copies them back from the source after encoding.
 
+When the file has a forced English text track:
+
+- OCR cues with the same timing (±40 ms) take its text, since alien-language lines are often drawn in a stylized font that OCR turns into garbage.
+- It stays the default and moves to the first subtitle position, so Plex shows it without subtitles being switched on (Plex: *Shown with foreign audio*).
+
+New SRT tracks are labeled, and so are their unnamed PGS originals:
+
+- **Commentary:** under 20% of cues start with the film's dialogue cues. Commentary tracks are never made the default.
+- **SDH:** sound descriptions in brackets in over 3% of cues.
+
 ## Audio
 
 `Invoke-Handbrake` keeps every audio track (foreign films keep their original language), decided per track by `Get-HandbrakeAudioPlan`:

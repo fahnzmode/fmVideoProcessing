@@ -205,7 +205,7 @@ function Get-HandbrakeAudioPlan {
             Atmos    = ($codec -match 'Atmos') -or ($codec -match 'E-AC-3' -and "$($t.properties.track_name)" -match 'Atmos')
             Lossless = $lossless
             IsAc3    = $codec -match '^(AC-3|E-AC-3)' -and $codec -notmatch 'Atmos'
-            Name     = "$($t.properties.track_name)" -replace ',', ' -'
+            Name     = ("$($t.properties.track_name)" -replace ',', ' -') -creplace '^commentary', 'Commentary'
         }
     }
     # Track names: HandBrake otherwise copies the source name onto converted tracks ("DTS-HD MA 5.1" on an AC3
@@ -607,6 +607,51 @@ function Get-SrtCue([string]$Text) {
     }
 }
 
+function Set-SrtForcedText {
+    # Alien-language lines (Klingon, Vulcan) are often drawn in a stylized font in the full PGS track, which OCR
+    # turns into garbage ("TACT! CAL, STANO *Y ON TO-P-OO-S"). If the file also has a forced text track, use its
+    # clean text for every OCR cue with the same timing. Returns the replaced cues.
+    param([string]$Path, [string]$ForcedPath)
+    $toMs = { param($t) $p = $t -split '[:,.]'; (([int]$p[0] * 60 + [int]$p[1]) * 60 + [int]$p[2]) * 1000 + [int]$p[3] }
+    $span = { param($timing) $a, $b = $timing -split ' --> '; @((& $toMs $a.Trim()), (& $toMs ($b.Trim() -split ' ')[0])) }
+    $forced = @(Get-SrtCue (Get-Content -LiteralPath $ForcedPath -Raw -Encoding utf8) | ForEach-Object {
+            $s = & $span $_.Timing; [pscustomobject]@{ Start = $s[0]; End = $s[1]; Text = $_.Text } })
+    if (!$forced) { return }
+    $cues = @(Get-SrtCue (Get-Content -LiteralPath $Path -Raw -Encoding utf8))
+    $changed = foreach ($cue in $cues) {
+        $s = & $span $cue.Timing
+        $match = $forced | Where-Object { [Math]::Abs($_.Start - $s[0]) -le 40 -and [Math]::Abs($_.End - $s[1]) -le 40 } | Select-Object -First 1
+        if ($match -and $match.Text -cne $cue.Text) {
+            [pscustomobject]@{ Id = $cue.Id; Timing = $cue.Timing; Old = $cue.Text; New = $match.Text }
+            $cue.Text = $match.Text
+        }
+    }
+    if ($changed) {
+        $srt = ($cues | ForEach-Object { "$($_.Id)`r`n$($_.Timing)`r`n$($_.Text -replace "`n", "`r`n")`r`n" }) -join "`r`n"
+        Set-Content -LiteralPath $Path $srt -Encoding utf8 -NoNewline
+    }
+    $changed
+}
+
+function Test-SrtCommentary {
+    # A commentary subtitle track transcribes people talking over the film, so almost none of its cues start with
+    # the film's dialogue cues; a second dialogue track (SDH, alternative translation) shares most of them.
+    param([string]$Path, [string]$ReferencePath, [double]$MaxShared = 0.2)
+    $starts = {
+        param($p)
+        Get-SrtCue (Get-Content -LiteralPath $p -Raw -Encoding utf8) | ForEach-Object {
+            $t = ($_.Timing -split ' --> ')[0] -split '[:,.]'
+            [int][Math]::Floor(((([int]$t[0] * 60 + [int]$t[1]) * 60 + [int]$t[2]) * 1000 + [int]$t[3]) / 100)
+        }
+    }
+    $reference = [Collections.Generic.HashSet[int]]::new()
+    foreach ($b in & $starts $ReferencePath) { [void]$reference.Add($b - 1); [void]$reference.Add($b); [void]$reference.Add($b + 1) }
+    $mine = @(& $starts $Path)
+    if ($mine.Count -lt 20 -or $reference.Count -eq 0) { return $false }
+    $shared = @($mine | Where-Object { $reference.Contains($_) }).Count / $mine.Count
+    $shared -lt $MaxShared
+}
+
 function Get-EditDistance([string]$A, [string]$B) {
     $prev = 0..$B.Length
     for ($i = 1; $i -le $A.Length; $i++) {
@@ -789,6 +834,9 @@ function Add-OcrSubtitle {
 
                 $reviewLog = Join-Path $work 'subtitle-review.txt'
                 $extract = @(foreach ($track in $englishPgs) { "$($track.id):$(Join-Path $work "track$($track.id).sup")" })
+                $forcedText = @($english | Where-Object { $_.properties.codec_id -eq 'S_TEXT/UTF8' -and $_.properties.forced_track })[0]
+                $forcedPath = Join-Path $work 'forced.srt'
+                if ($forcedText) { $extract += "$($forcedText.id):$forcedPath" }
                 $log = mkvextract $source tracks @extract 2>&1
                 if ($LASTEXITCODE -ge 2) { throw "mkvextract failed ($LASTEXITCODE): $($log | Select-Object -Last 3)" }
 
@@ -805,31 +853,62 @@ function Add-OcrSubtitle {
                     $cues = ([regex]::Matches($text, '(?m)^\d+\r?\n\d\d:\d\d')).Count
                     if ($cues -eq 0) { Write-Warning "No subtitles recognised in track $($track.id)"; continue }
                     Write-Host "  $cues subtitles" -ForegroundColor Blue
+                    Add-Content $reviewLog "== Track $($track.id) $($track.properties.track_name)" -Encoding utf8
+                    if ($forcedText -and !$track.properties.forced_track) {
+                        $fromForced = @(Set-SrtForcedText $srt.FullName $forcedPath)
+                        if ($fromForced) {
+                            Write-Host "  $($fromForced.Count) cues taken from the forced text track" -ForegroundColor Blue
+                            Add-Content $reviewLog "Taken from the forced text track ($($fromForced.Count) cues):" -Encoding utf8
+                            $fromForced | ForEach-Object { Add-Content $reviewLog "#$($_.Id)  $($_.Timing)`n  - $($_.Old -replace "`n", ' / ')`n  + $($_.New -replace "`n", ' / ')" -Encoding utf8 }
+                        }
+                    }
                     if (!$SkipReview) {
-                        Add-Content $reviewLog "== Track $($track.id) $($track.properties.track_name)" -Encoding utf8
                         Invoke-SubtitleReview $srt.FullName -Model $ReviewModel -LogPath $reviewLog -WhatIf:$false | Out-Null
                     }
                     [pscustomobject]@{ Track = $track; Path = $srt.FullName }
                 }
                 if (!$srts) { continue }
+                $srts = @($srts)
+                # Label commentary subtitle tracks (compared with the first full English track, the film's dialogue)
+                $reference = $srts | Where-Object { !$_.Track.properties.forced_track } | Select-Object -First 1
+                foreach ($srt in $srts) {
+                    $isCommentary = $reference -and $srt -ne $reference -and !$srt.Track.properties.forced_track -and
+                        "$($srt.Track.properties.track_name)" -notmatch '(?i)sdh|deaf' -and (Test-SrtCommentary $srt.Path $reference.Path)
+                    # SDH: sound descriptions in brackets ("[door slams]") in more than 3% of cues
+                    $text = Get-Content -LiteralPath $srt.Path -Raw -Encoding utf8
+                    $isSdh = !$isCommentary -and !$srt.Track.properties.forced_track -and
+                        ([regex]::Matches($text, '\[[^\]\r\n]{2,}\]')).Count -gt 0.03 * ([regex]::Matches($text, '(?m)^\d+\r?\n\d\d:')).Count
+                    $label = if ($isCommentary) { 'Commentary' } elseif ($isSdh) { 'SDH' }
+                    $srt | Add-Member -NotePropertyName Commentary -NotePropertyValue ([bool]$isCommentary)
+                    $srt | Add-Member -NotePropertyName Label -NotePropertyValue $label
+                    if ($label) { Write-Host "  track $($srt.Track.id) looks like $label" -ForegroundColor Blue }
+                }
 
-                # Remux: originals (existing subtitles no longer default), then the SRTs, ordered ahead of the old subtitles
+                # Remux: originals, then the SRTs, ordered ahead of the old subtitles. The first new full SRT becomes the
+                # default - unless there is a forced English text track (foreign dialogue in an English film), which
+                # then stays/becomes the default so players show it without subtitles being switched on.
                 $output = Join-Path $work "$($file.BaseName).ocr.mkv"
                 $mergeArgs = @('-o', $output)
-                foreach ($sub in $subs) { $mergeArgs += '--default-track-flag', "$($sub.id):0" }
+                foreach ($sub in $subs) { $mergeArgs += '--default-track-flag', "$($sub.id):$([int]($forcedText -and $sub.id -eq $forcedText.id))" }
+                foreach ($srt in ($srts | Where-Object { $_.Label -and !$_.Track.properties.track_name })) { $mergeArgs += '--track-name', "$($srt.Track.id):$($srt.Label)" }
                 $mergeArgs += $source
-                $defaultSet = $false
+                $defaultSet = [bool]$forcedText
                 foreach ($srt in $srts) {
                     $forced = [bool]$srt.Track.properties.forced_track
-                    $isDefault = !$forced -and !$defaultSet
+                    $isDefault = !$forced -and !$srt.Commentary -and !$defaultSet
                     if ($isDefault) { $defaultSet = $true }
-                    $name = if ($srt.Track.properties.track_name) { "$($srt.Track.properties.track_name) (SRT)" } else { 'English (SRT)' }
+                    $name = if ($srt.Commentary -and "$($srt.Track.properties.track_name)" -notmatch '(?i)comment') { 'Commentary (SRT)' }
+                    elseif ($srt.Label -and !$srt.Track.properties.track_name) { "$($srt.Label) (SRT)" }
+                    elseif ($srt.Track.properties.track_name) { "$($srt.Track.properties.track_name) (SRT)" } else { 'English (SRT)' }
                     $mergeArgs += '--language', '0:eng', '--track-name', "0:$name", '--sub-charset', '0:UTF-8',
                         '--default-track-flag', "0:$([int]$isDefault)", '--forced-display-flag', "0:$([int]$forced)", $srt.Path
                 }
+                # A forced text track goes first: Plex auto-selects an embedded forced track more reliably when it is
+                # the first subtitle track
                 $order = @($info.tracks | Where-Object type -ne 'subtitles' | ForEach-Object { "0:$($_.id)" })
+                if ($forcedText) { $order += "0:$($forcedText.id)" }
                 $order += 1..$srts.Count | ForEach-Object { "$($_):0" }
-                $order += $subs | ForEach-Object { "0:$($_.id)" }
+                $order += $subs | Where-Object { !$forcedText -or $_.id -ne $forcedText.id } | ForEach-Object { "0:$($_.id)" }
                 $mergeArgs += '--track-order', ($order -join ',')
 
                 $log = mkvmerge @mergeArgs 2>&1
