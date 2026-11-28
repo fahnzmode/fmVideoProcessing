@@ -176,6 +176,88 @@ function Confirm-EnglishCode {
     }
 }
 
+function Get-HandbrakeAudioPlan {
+    <#
+    Decides what HandBrake does with each audio track. Every source track is kept, in order, except that a
+    track Plex on Xbox can't use well gets an AC3 version placed in front of it:
+      - Atmos (TrueHD Atmos, or E-AC-3 named Atmos) and 7.1 lossless (TrueHD, DTS-HD MA, FLAC, PCM): the
+        original is passed through, preceded by an AC3 5.1 version made from it - unless the file already has
+        an AC3/E-AC-3 5.1 track in the same language, which is then moved in front of it instead.
+      - AC3, E-AC-3 and AAC are passed through unchanged (re-encoding a lossy track only loses quality).
+      - Everything else (DTS, 5.1/2.0 lossless, MP2, ...) is converted to AC3 (5.1 max).
+    The first output track is the default, so Plex picks the AC3 5.1 track rather than the passthrough.
+    Returns @{ Tracks = '1,1,2'; Encoders = 'ac3,copy:truehd,copy:ac3'; Summary = '...' } or $null if no audio.
+    #>
+    param([Parameter(Mandatory = $true)][string]$Path)
+    $audio = @((& mkvmerge -J $Path | ConvertFrom-Json).tracks | Where-Object { $_.type -eq 'audio' })
+    if (!$audio) { return $null }
+    $copyFor = @{ 'TrueHD' = 'copy:truehd'; 'DTS-HD Master Audio' = 'copy:dtshd'; 'FLAC' = 'copy:flac'; 'PCM' = 'copy:pcm' }
+    $items = for ($i = 0; $i -lt $audio.Count; $i++) {
+        $t = $audio[$i]
+        $codec = "$($t.codec)"
+        $channels = [int]$t.properties.audio_channels
+        $lossless = $copyFor.Keys | Where-Object { $codec -like "$_*" } | Select-Object -First 1
+        [pscustomobject]@{
+            Index    = $i + 1
+            Lang     = "$($t.properties.language)"
+            Codec    = $codec
+            Channels = $channels
+            Atmos    = ($codec -match 'Atmos') -or ($codec -match 'E-AC-3' -and "$($t.properties.track_name)" -match 'Atmos')
+            Lossless = $lossless
+            IsAc3    = $codec -match '^(AC-3|E-AC-3)' -and $codec -notmatch 'Atmos'
+            Name     = "$($t.properties.track_name)" -replace ',', ' -'
+        }
+    }
+    # Track names: HandBrake otherwise copies the source name onto converted tracks ("DTS-HD MA 5.1" on an AC3
+    # track) and names unnamed tracks after a stereo mixdown ("Stereo" on a 7.1 TrueHD track)
+    $layout = { param($ch) switch ($ch) { 1 { '1.0' } 2 { '2.0' } 6 { '5.1' } 8 { '7.1' } default { "$($ch)ch" } } }
+    $passName = {
+        param($t)
+        if ($t.Name) { return $t.Name }
+        $c = switch -Regex ($t.Codec) { '^E-AC-3' { 'Dolby Digital Plus' } '^AC-3' { 'Dolby Digital' } default { $t.Codec -replace ' Master Audio', ' MA' } }
+        "$c $(& $layout $t.Channels)"
+    }
+    $ac3Name = {
+        param($t)
+        # keep a descriptive source name (e.g. "Commentary with ..."), not one describing the old format
+        if ($t.Name -and $t.Name -notmatch '(?i)dts|truehd|atmos|pcm|flac|master|dolby|surround|stereo|mono|\d\.\d') { return $t.Name }
+        "Dolby Digital $(& $layout ([math]::Min($t.Channels, 6)))"
+    }
+    $used = @{}
+    $tracks = @(); $encoders = @(); $names = @(); $summary = @()
+    foreach ($t in $items) {
+        if ($used[$t.Index]) { continue }
+        $keepBig = $t.Atmos -or ($t.Lossless -and $t.Channels -gt 6)
+        if ($keepBig) {
+            $passthru = if ($t.Lossless) { $copyFor[$t.Lossless] } else { 'copy:eac3' }
+            $compat = $items | Where-Object { !$used[$_.Index] -and $_.Index -ne $t.Index -and $_.IsAc3 -and $_.Channels -ge 6 -and $_.Lang -eq $t.Lang } | Select-Object -First 1
+            if ($compat) {
+                $tracks += $compat.Index; $encoders += $(if ($compat.Codec -match 'E-AC-3') { 'copy:eac3' } else { 'copy:ac3' }); $names += & $passName $compat
+                $summary += "$($compat.Index) $($compat.Lang) $($compat.Codec) $($compat.Channels)ch: copy (moved in front of track $($t.Index))"
+                $used[$compat.Index] = $true
+            }
+            else {
+                $tracks += $t.Index; $encoders += 'ac3'; $names += & $ac3Name $t
+                $summary += "$($t.Index) $($t.Lang) $($t.Codec) $($t.Channels)ch: AC3 5.1 version"
+            }
+            $tracks += $t.Index; $encoders += $passthru; $names += & $passName $t
+            $summary += "$($t.Index) $($t.Lang) $($t.Codec) $($t.Channels)ch: $passthru"
+        }
+        elseif ($t.Codec -match '^(AC-3|E-AC-3|AAC)') {
+            $enc = switch -Regex ($t.Codec) { '^E-AC-3' { 'copy:eac3' } '^AC-3' { 'copy:ac3' } default { 'copy:aac' } }
+            $tracks += $t.Index; $encoders += $enc; $names += & $passName $t
+            $summary += "$($t.Index) $($t.Lang) $($t.Codec) $($t.Channels)ch: $enc"
+        }
+        else {
+            $tracks += $t.Index; $encoders += 'ac3'; $names += & $ac3Name $t
+            $summary += "$($t.Index) $($t.Lang) $($t.Codec) $($t.Channels)ch: ac3"
+        }
+        $used[$t.Index] = $true
+    }
+    for ($i = 0; $i -lt $summary.Count; $i++) { $summary[$i] += " '$($names[$i])'" }
+    @{ Tracks = $tracks -join ','; Encoders = $encoders -join ','; Names = $names -join ','; Summary = $summary }
+}
+
 function Invoke-Handbrake {
     [cmdletbinding(SupportsShouldProcess=$true)]
     param(
@@ -292,9 +374,14 @@ function Invoke-Handbrake {
                     $handbrakeArgs += "--cfr"                # constant framerate
         
                 ### Audio Options
-                    if ($numAudio -gt 0) {
-                        $handbrakeArgs += "--audio", ($includeAudioTracks -join ',')             # audio tracks
-                        $handbrakeArgs += "--aencoder", "ac3"
+                    # All tracks kept; Atmos / 7.1 lossless passed through behind an AC3 5.1 default (see Get-HandbrakeAudioPlan)
+                    $audioPlan = Get-HandbrakeAudioPlan $_.FullName
+                    if ($audioPlan) {
+                        $audioPlan.Summary | ForEach-Object { Write-Host "  audio $_" -ForegroundColor Blue }
+                        $handbrakeArgs += "--audio", $audioPlan.Tracks
+                        $handbrakeArgs += "--aencoder", $audioPlan.Encoders
+                        $handbrakeArgs += "--aname", $audioPlan.Names
+                        $handbrakeArgs += "--audio-fallback", "ac3"   # if a passthrough isn't possible
                     }
         
                 ### Picture Settings
@@ -905,6 +992,7 @@ function Confirm-VideoToolUpdate {
 
 Export-ModuleMember -Function Invoke-MakeMkv
 Export-ModuleMember -Function Invoke-Handbrake
+Export-ModuleMember -Function Get-HandbrakeAudioPlan
 Export-ModuleMember -Function Get-VideoToolStatus
 Export-ModuleMember -Function Confirm-VideoToolUpdate
 Export-ModuleMember -Function Install-VideoTool
