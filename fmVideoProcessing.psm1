@@ -333,16 +333,8 @@ function Invoke-Handbrake {
                 $subtitleLangs = (mediainfo --Inform='Text;%Language%,' $_.FullName) -split ','
                 Write-Host "Found $numSubtitle subtitle tracks - $subtitleLangs" -ForegroundColor Blue
     
-                $includeSubtitleTracks = @()
-                for ($i = 1; $i -le $subtitleLangs.Count; $i++) {
-                    $index = $i - 1
-                    if ($subtitleLangs[$index]) {
-                        #if (Confirm-EnglishCode($subtitleLangs[$index])) {
-                            $includeSubtitleTracks += $i
-                        #    break
-                        #}
-                    }
-                }
+                # All subtitle tracks are kept, including ones with no language tag (which used to be dropped)
+                $includeSubtitleTracks = if ([int]$numSubtitle -gt 0) { @(1..[int]$numSubtitle) } else { @() }
 
                 $videoFormat, $scanType, $bitDepth, $hdrFormat, $width = ((mediainfo --Inform='Video;%Format%|%ScanType%|%BitDepth%|%HDR_Format%|%Width%' $_.FullName) | Select-Object -First 1) -split '\|'
                 $isHighBitDepth = ([int]$bitDepth -gt 8) -or [bool]$hdrFormat
