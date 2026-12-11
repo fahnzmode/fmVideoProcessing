@@ -758,8 +758,9 @@ OCRs English PGS (image) subtitles to SRT and adds them to the MKV, so clients t
 .DESCRIPTION
 For each MKV: extracts the English PGS tracks (mkvextract), OCRs them with Subtitle Edit's nOCR engine
 (seconv), applies OCR error fixes, proofreads the result with Claude Code (Invoke-SubtitleReview; skip with
--SkipReview, changes logged to '<name>.subtitle-review.txt' next to the MKV), then remuxes (mkvmerge) with the SRT tracks placed ahead of the original
-subtitles and the first non-forced SRT set as default. Original PGS tracks are kept. Files that already have an
+-SkipReview, changes logged to '<name>.subtitle-review.txt' next to the MKV), then remuxes (mkvmerge). Original PGS
+tracks are kept. For full-height 4K the SRT tracks go ahead of the original subtitles and the first full SRT is the
+default; otherwise the original English PGS stay first with their default, followed by the SRTs (-DefaultSubtitle). Files that already have an
 English text subtitle are skipped unless -Force. Files on network paths are processed in -WorkDirectory and
 copied back, since mkvextract/mkvmerge read slowly over SMB.
 .EXAMPLE
@@ -778,7 +779,12 @@ function Add-OcrSubtitle {
         [switch]$Force,
         # Skip proofreading the OCR output with Claude Code (Invoke-SubtitleReview)
         [switch]$SkipReview,
-        [string]$ReviewModel = 'sonnet'
+        [string]$ReviewModel = 'sonnet',
+        # Which English subtitle is the default. Auto: the new SRT only for full-height 4K video (taller than
+        # 2100 px), where Plex on Xbox freezes burning PGS in; otherwise the original PGS stays default and first, as
+        # the disc intended (styling, positioning), and the SRT is an alternative after it.
+        [ValidateSet('Auto', 'Srt', 'Pgs')]
+        [string]$DefaultSubtitle = 'Auto'
     )
     begin {
         $ocrDb = Join-Path $env:APPDATA 'Subtitle Edit\Ocr\Latin.nocr'
@@ -876,15 +882,27 @@ function Add-OcrSubtitle {
                     if ($label) { Write-Host "  track $($srt.Track.id) looks like $label" -ForegroundColor Blue }
                 }
 
-                # Remux: originals, then the SRTs, ordered ahead of the old subtitles. The first new full SRT becomes the
-                # default - unless there is a forced English text track (foreign dialogue in an English film), which
-                # then stays/becomes the default so players show it without subtitles being switched on.
+                # Which subtitle is the default (see -DefaultSubtitle)
+                $height = 0
+                $video = $info.tracks | Where-Object type -eq 'video' | Select-Object -First 1
+                if ($video.properties.pixel_dimensions -match 'x(\d+)$') { $height = [int]$Matches[1] }
+                $srtDefault = $DefaultSubtitle -eq 'Srt' -or ($DefaultSubtitle -eq 'Auto' -and $height -gt 2100)
+                # PGS default: the original of the first full (not forced, not commentary) SRT
+                $pgsDefault = if (!$srtDefault) { ($srts | Where-Object { !$_.Track.properties.forced_track -and !$_.Commentary } | Select-Object -First 1).Track }
+                Write-Host "Default subtitle: $(if ($forcedText) { 'forced English text track' } elseif ($srtDefault) { 'new SRT' } elseif ($pgsDefault) { "original PGS (track $($pgsDefault.id))" } else { 'none' }) - video $height px tall" -ForegroundColor Blue
+
+                # Remux. A forced English text track (foreign dialogue in an English film) is always the default, so
+                # players show it without subtitles being switched on. Otherwise the default is the first full new SRT
+                # (full-height 4K) or its original PGS track.
                 $output = Join-Path $work "$($file.BaseName).ocr.mkv"
                 $mergeArgs = @('-o', $output)
-                foreach ($sub in $subs) { $mergeArgs += '--default-track-flag', "$($sub.id):$([int]($forcedText -and $sub.id -eq $forcedText.id))" }
+                foreach ($sub in $subs) {
+                    $isDefault = if ($forcedText) { $sub.id -eq $forcedText.id } else { $pgsDefault -and $sub.id -eq $pgsDefault.id }
+                    $mergeArgs += '--default-track-flag', "$($sub.id):$([int][bool]$isDefault)"
+                }
                 foreach ($srt in ($srts | Where-Object { $_.Label -and !$_.Track.properties.track_name })) { $mergeArgs += '--track-name', "$($srt.Track.id):$($srt.Label)" }
                 $mergeArgs += $source
-                $defaultSet = [bool]$forcedText
+                $defaultSet = [bool]$forcedText -or !$srtDefault
                 foreach ($srt in $srts) {
                     $forced = [bool]$srt.Track.properties.forced_track
                     $isDefault = !$forced -and !$srt.Commentary -and !$defaultSet
@@ -896,11 +914,17 @@ function Add-OcrSubtitle {
                         '--default-track-flag', "0:$([int]$isDefault)", '--forced-display-flag', "0:$([int]$forced)", $srt.Path
                 }
                 # A forced text track goes first: Plex auto-selects an embedded forced track more reliably when it is
-                # the first subtitle track
+                # the first subtitle track. Then the SRTs (when one is the default), or the original English subtitles
+                # followed by the SRTs, then the rest.
                 $order = @($info.tracks | Where-Object type -ne 'subtitles' | ForEach-Object { "0:$($_.id)" })
                 if ($forcedText) { $order += "0:$($forcedText.id)" }
+                $rest = @($subs | Where-Object { !$forcedText -or $_.id -ne $forcedText.id })
+                if (!$srtDefault) {
+                    $order += $rest | Where-Object { $_.id -in $english.id } | ForEach-Object { "0:$($_.id)" }
+                    $rest = @($rest | Where-Object { $_.id -notin $english.id })
+                }
                 $order += 1..$srts.Count | ForEach-Object { "$($_):0" }
-                $order += $subs | Where-Object { !$forcedText -or $_.id -ne $forcedText.id } | ForEach-Object { "0:$($_.id)" }
+                $order += $rest | ForEach-Object { "0:$($_.id)" }
                 $mergeArgs += '--track-order', ($order -join ',')
 
                 $log = mkvmerge @mergeArgs 2>&1
