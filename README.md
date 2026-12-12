@@ -26,7 +26,7 @@ Every tool is called by name from `PATH` (no aliases), so they work the same fro
 
 ## Subtitles
 
-Plex on Xbox can't draw PGS (Blu-ray image) subtitles: it asks the server to burn them in, which forces a full transcode and hangs on full-height (2160 px) 4K. `Invoke-Handbrake` therefore runs `Add-OcrSubtitle` on each encode (skip with `-SkipOcrSubtitles`): English PGS tracks are OCR'd to SRT (Subtitle Edit nOCR + OCR error fixes) and added; the PGS tracks are kept. Which one is the default (`-DefaultSubtitle`, `Auto` by default):
+Plex on Xbox can't draw PGS (Blu-ray image) subtitles: it asks the server to burn them in, which forces a full transcode and hangs on full-height (2160 px) 4K. `Invoke-Handbrake` therefore runs `Add-OcrSubtitle` on each encode (skip with `-SkipOcrSubtitles`): English PGS tracks (and DVD VobSub ones) are OCR'd to SRT (Subtitle Edit nOCR + OCR error fixes, dropping cues the OCR couldn't read at all) and added; the image tracks are kept. Which one is the default (`-DefaultSubtitle`, `Auto` by default):
 
 - **Full-height 4K (over 2100 px tall):** the SRT goes ahead of the original subtitles and is the default.
 - **Everything else (1080p, letterboxed 4K):** burning PGS in works there, so the original PGS stays first and default, as the disc intended (styling, positioning), with the SRT right after it as an alternative.

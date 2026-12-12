@@ -682,10 +682,12 @@ function Invoke-SubtitleReview {
     $cues = @(Get-SrtCue (Get-Content -LiteralPath $Path -Raw -Encoding utf8))
     if (!$cues) { Write-Warning "No cues found in '$Path'"; return }
 
-    $batches = for ($i = 0; $i -lt $cues.Count; $i += $script:SubtitleReviewBatchSize) {
-        , @($cues[$i..([Math]::Min($i + $script:SubtitleReviewBatchSize, $cues.Count) - 1)] | ForEach-Object { @{ id = $_.Id; text = $_.Text } })
+    # A list, not loop output: PowerShell unrolls a single batch into its cues, which sent each cue on its own
+    $batches = [Collections.Generic.List[object]]::new()
+    for ($i = 0; $i -lt $cues.Count; $i += $script:SubtitleReviewBatchSize) {
+        $batches.Add(@($cues[$i..([Math]::Min($i + $script:SubtitleReviewBatchSize, $cues.Count) - 1)] | ForEach-Object { @{ id = $_.Id; text = $_.Text } }))
     }
-    Write-Host "Reviewing $($cues.Count) subtitles with Claude ($Model, $(@($batches).Count) batches)" -ForegroundColor Blue
+    Write-Host "Reviewing $($cues.Count) subtitles with Claude ($Model, $($batches.Count) batches)" -ForegroundColor Blue
 
     $prompt = $script:SubtitleReviewPrompt; $schema = $script:SubtitleReviewSchema
     $runDir = Join-Path $env:TEMP 'fmVideoProcessing\review'   # neutral working folder (no project CLAUDE.md)
@@ -753,11 +755,11 @@ function Invoke-SubtitleReview {
 
 <#
 .SYNOPSIS
-OCRs English PGS (image) subtitles to SRT and adds them to the MKV, so clients that can't draw PGS
+OCRs English image subtitles (PGS or VobSub) to SRT and adds them to the MKV, so clients that can't draw them
 (e.g. Plex on Xbox, which otherwise burns them in and forces a 4K transcode) can show subtitles.
 .DESCRIPTION
-For each MKV: extracts the English PGS tracks (mkvextract), OCRs them with Subtitle Edit's nOCR engine
-(seconv), applies OCR error fixes, proofreads the result with Claude Code (Invoke-SubtitleReview; skip with
+For each MKV: extracts the English PGS/VobSub tracks (mkvextract), OCRs them with Subtitle Edit's nOCR engine
+(seconv), applies OCR error fixes, drops cues the OCR couldn't read at all (mostly '*'), proofreads the result with Claude Code (Invoke-SubtitleReview; skip with
 -SkipReview, changes logged to '<name>.subtitle-review.txt' next to the MKV), then remuxes (mkvmerge). Original PGS
 tracks are kept. For full-height 4K the SRT tracks go ahead of the original subtitles and the first full SRT is the
 default; otherwise the original English PGS stay first with their default, followed by the SRTs (-DefaultSubtitle). Files that already have an
@@ -813,10 +815,11 @@ function Add-OcrSubtitle {
             $english = @($subs | Where-Object { $_.properties.language -in 'eng', 'en' -or $_.properties.language_ietf -like 'en*' })
             # a forced-only text track (foreign dialogue) doesn't count: the full subtitles still need converting
             $englishText = @($english | Where-Object { $_.properties.codec_id -like 'S_TEXT/*' -and !$_.properties.forced_track })
-            $englishPgs = @($english | Where-Object { $_.properties.codec_id -eq 'S_HDMV/PGS' })
-            if (!$englishPgs) { Write-Host "No English PGS subtitles - skipping" -ForegroundColor Blue; continue }
+            # image subtitles: PGS (Blu-ray) or VobSub (DVD)
+            $englishImage = @($english | Where-Object { $_.properties.codec_id -in 'S_HDMV/PGS', 'S_VOBSUB' })
+            if (!$englishImage) { Write-Host "No English PGS/VobSub subtitles - skipping" -ForegroundColor Blue; continue }
             if ($englishText -and !$Force) { Write-Host "Already has English text subtitles - skipping (use -Force to add anyway)" -ForegroundColor Blue; continue }
-            if (!$PSCmdlet.ShouldProcess($file.FullName, "OCR $($englishPgs.Count) English PGS track(s) to SRT and remux")) { continue }
+            if (!$PSCmdlet.ShouldProcess($file.FullName, "OCR $($englishImage.Count) English image subtitle track(s) to SRT and remux")) { continue }
 
             $work = Join-Path $WorkDirectory ([guid]::NewGuid().ToString('n').Substring(0, 8))
             New-Item -ItemType Directory -Path $work -Force | Out-Null
@@ -831,27 +834,42 @@ function Add-OcrSubtitle {
                 }
 
                 $reviewLog = Join-Path $work 'subtitle-review.txt'
-                $extract = @(foreach ($track in $englishPgs) { "$($track.id):$(Join-Path $work "track$($track.id).sup")" })
+                # mkvextract writes VobSub as track.idx + track.sub; seconv reads the .idx
+                $isVobSub = { param($t) $t.properties.codec_id -eq 'S_VOBSUB' }
+                $extract = @(foreach ($track in $englishImage) { "$($track.id):$(Join-Path $work "track$($track.id).$(if (& $isVobSub $track) { 'sub' } else { 'sup' })")" })
                 $forcedText = @($english | Where-Object { $_.properties.codec_id -eq 'S_TEXT/UTF8' -and $_.properties.forced_track })[0]
                 $forcedPath = Join-Path $work 'forced.srt'
                 if ($forcedText) { $extract += "$($forcedText.id):$forcedPath" }
                 $log = mkvextract $source tracks @extract 2>&1
                 if ($LASTEXITCODE -ge 2) { throw "mkvextract failed ($LASTEXITCODE): $($log | Select-Object -Last 3)" }
 
-                $srts = foreach ($track in $englishPgs) {
+                $srts = foreach ($track in $englishImage) {
                     $out = Join-Path $work "ocr$($track.id)"
                     Write-Host "OCR track $($track.id) $($track.properties.track_name)" -ForegroundColor Blue
-                    seconv (Join-Path $work "track$($track.id).sup") subrip @ocrArgs @fceArgs "--output-folder:$out" --overwrite | Out-Null
+                    seconv (Join-Path $work "track$($track.id).$(if (& $isVobSub $track) { 'idx' } else { 'sup' })") subrip @ocrArgs @fceArgs "--output-folder:$out" --overwrite | Out-Null
                     $srt = Get-ChildItem $out -Filter *.srt -ErrorAction SilentlyContinue | Select-Object -First 1
                     if (!$srt) { Write-Warning "OCR produced nothing for track $($track.id)"; continue }
 
                     $text = Get-Content $srt.FullName -Raw -Encoding utf8
                     foreach ($pattern in $script:OcrTextFixes.Keys) { $text = [regex]::Replace($text, $pattern, $script:OcrTextFixes[$pattern]) }
+                    # nOCR writes '*' for characters it can't match (the error fixes may turn them into '-'); cues
+                    # that are mostly such symbols are corrupt or unreadable images (seen in VobSub), not dialogue,
+                    # so drop them: fewer than a quarter of the characters are letters, digits or music notes
+                    $isJunk = { param($cue) $c = $cue.Text -replace '<[^>]+>|\s', ''; ([regex]::Matches($c, '[\p{L}\p{N}♪]')).Count -lt $c.Length / 4 }
+                    $all = @(Get-SrtCue $text)
+                    $junk = @($all | Where-Object { & $isJunk $_ })
+                    $kept = @($all | Where-Object { !(& $isJunk $_) })
+                    if ($junk) {
+                        $i = 0
+                        $text = ($kept | ForEach-Object { $i++; "$i`r`n$($_.Timing)`r`n$($_.Text -replace "`n", "`r`n")`r`n" }) -join "`r`n"
+                        Write-Host "  dropped $($junk.Count) unreadable cue(s)" -ForegroundColor Yellow
+                    }
                     Set-Content $srt.FullName $text -Encoding utf8 -NoNewline
                     $cues = ([regex]::Matches($text, '(?m)^\d+\r?\n\d\d:\d\d')).Count
                     if ($cues -eq 0) { Write-Warning "No subtitles recognised in track $($track.id)"; continue }
                     Write-Host "  $cues subtitles" -ForegroundColor Blue
                     Add-Content $reviewLog "== Track $($track.id) $($track.properties.track_name)" -Encoding utf8
+                    if ($junk) { Add-Content $reviewLog "Dropped $($junk.Count) unreadable cue(s) at: $(($junk | ForEach-Object { ($_.Timing -split ' ')[0] }) -join ', ')" -Encoding utf8 }
                     if ($forcedText -and !$track.properties.forced_track) {
                         $fromForced = @(Set-SrtForcedText $srt.FullName $forcedPath)
                         if ($fromForced) {
