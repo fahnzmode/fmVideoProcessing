@@ -57,6 +57,7 @@ New SRT tracks are labeled, and so are their unnamed PGS originals:
 
 - Atmos (TrueHD Atmos, or E-AC-3 named Atmos) and 7.1 lossless tracks are passed through unchanged, behind an AC3 5.1 version — or behind an existing AC3/E-AC-3 5.1 track in the same language, moved in front. The first track is the default, so Plex on Xbox (which converts TrueHD to AAC) plays AC3 5.1, while the full track stays available.
 - AC3, E-AC-3 and AAC are passed through; everything else (DTS, 5.1/2.0 lossless, ...) becomes AC3.
+- A 5.1/2.0 lossless track directly followed by an AC3/E-AC-3 track with the same language and channels (the disc's Dolby Digital version of the same mix) is dropped and that track kept, instead of ending up with two copies of the mix.
 - Tracks are named for what they now are (`Dolby Digital 5.1`, `TrueHD Atmos 7.1`); descriptive source names such as commentaries are kept.
 
 ## Re-encoding existing rips

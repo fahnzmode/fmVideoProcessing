@@ -243,6 +243,18 @@ function Get-HandbrakeAudioPlan {
             $tracks += $t.Index; $encoders += $passthru; $names += & $passName $t
             $summary += "$($t.Index) $($t.Lang) $($t.Codec) $($t.Channels)ch: $passthru"
         }
+        elseif ($t.Lossless -and ($companion = $items | Where-Object {
+                    $_.Index -eq $t.Index + 1 -and !$used[$_.Index] -and $_.IsAc3 -and $_.Channels -eq $t.Channels -and $_.Lang -eq $t.Lang })) {
+            # Discs often follow a lossless 5.1 track with a Dolby Digital version of the same mix. Converting the
+            # lossless track to AC3 as well would leave two copies of that mix, so keep only the disc's own version.
+            $enc = if ($companion.Codec -match '^E-AC-3') { 'copy:eac3' } else { 'copy:ac3' }
+            $name = & $ac3Name $t
+            if ($name -like 'Dolby Digital *') { $name = & $passName $companion }
+            $tracks += $companion.Index; $encoders += $enc; $names += $name
+            # one summary line per output track (the names are appended by position below)
+            $summary += "$($companion.Index) $($companion.Lang) $($companion.Codec) $($companion.Channels)ch: $enc (same mix as track $($t.Index) $($t.Codec), which is dropped)"
+            $used[$companion.Index] = $true
+        }
         elseif ($t.Codec -match '^(AC-3|E-AC-3|AAC)') {
             $enc = switch -Regex ($t.Codec) { '^E-AC-3' { 'copy:eac3' } '^AC-3' { 'copy:ac3' } default { 'copy:aac' } }
             $tracks += $t.Index; $encoders += $enc; $names += & $passName $t
