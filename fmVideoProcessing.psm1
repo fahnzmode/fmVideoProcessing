@@ -8,6 +8,124 @@ everything (winget, plus seconv from Subtitle Edit's GitHub releases) and adds i
 
 # C:\Program Files\WindowsPowerShell\Modules\{module name}\{module name}.psm1
 
+#region Output and logging
+<#
+The terminal shows one line per step plus progress bars; the tools' own output (MakeMKV messages, HandBrake's
+encode log, seconv, mkvmerge) and per-file details go to the verbose stream (-Verbose) and to a timestamped log file.
+Logs (and subtitle review files) default to %TEMP%\fmVideoProcessing\logs, which Windows' temp-file cleanup
+(Disk Cleanup, Storage Sense) offers to clear; -LogFile <file or folder> puts them elsewhere, -LogFile '' turns
+the log off. A command's log also covers the commands it calls (Invoke-Handbrake -> Add-OcrSubtitle): the path is
+held in $vpLogFile, which PowerShell's dynamic scoping makes visible to everything called below.
+#>
+$script:DefaultLogDirectory = Join-Path $env:TEMP 'fmVideoProcessing\logs'
+
+function Resolve-VpLogFile {
+    # The log for a command: the caller's log when the command runs inside another one and wasn't given -LogFile,
+    # otherwise a new file (a folder gets an auto-named log in it). $null when logging is off.
+    param([Collections.IDictionary]$BoundParameters, [string]$LogFile, [string]$Name)
+    $inherited = Get-Variable -Name vpLogFile -ValueOnly -ErrorAction SilentlyContinue
+    # (a '' from $PSDefaultParameterValues doesn't switch off the log of a command that was given -LogFile)
+    if ($inherited -and (!$LogFile -or $BoundParameters.Keys -notcontains 'LogFile')) { return $inherited }
+    if (!$LogFile) { return $null }
+    $full = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($LogFile)
+    # a folder (existing, or a new path without an extension) gets an auto-named log
+    if ((Test-Path -LiteralPath $full -PathType Container) -or ![IO.Path]::GetExtension($full)) {
+        $safe = ($Name -replace '[\\/:*?"<>|]', '_').Trim()
+        $full = Join-Path $full "$(Get-Date -Format 'yyyyMMdd-HHmmss') $safe.log"
+    }
+    New-Item -ItemType Directory -Path (Split-Path $full) -Force | Out-Null
+    Write-Host "Log: $full" -ForegroundColor DarkGray
+    $full
+}
+
+function Get-VpLogDirectory {
+    # Where side files such as subtitle review logs go: next to the current log, else the default log folder
+    $file = Get-Variable -Name vpLogFile -ValueOnly -ErrorAction SilentlyContinue
+    $dir = if ($file) { Split-Path $file } else { $script:DefaultLogDirectory }
+    New-Item -ItemType Directory -Path $dir -Force | Out-Null
+    $dir
+}
+
+function Write-VpLog {
+    # Step: a new step (cyan). Info/Done: an indented result line (Done in green). Warn: a warning.
+    # Detail: verbose stream only. Every level is written to the log file, if there is one.
+    param([Parameter(Position = 0)][string]$Message, [ValidateSet('Detail', 'Step', 'Info', 'Done', 'Warn')][string]$Level = 'Detail')
+    $file = Get-Variable -Name vpLogFile -ValueOnly -ErrorAction SilentlyContinue
+    if ($file) { Add-Content -LiteralPath $file "$(Get-Date -Format 'yyyy-MM-dd HH:mm:ss') $($Level.ToUpper().PadRight(6)) $Message" -Encoding utf8 }
+    switch ($Level) {
+        'Step' { Write-Host $Message -ForegroundColor Cyan }
+        'Info' { Write-Host "  $Message" }
+        'Done' { Write-Host "  $Message" -ForegroundColor Green }
+        'Warn' { Write-Warning $Message }
+        default { Write-Verbose $Message }
+    }
+}
+
+function Format-VpDuration([timespan]$Span) {
+    if ($Span.TotalHours -ge 1) { '{0}h{1:00}m' -f [int][math]::Floor($Span.TotalHours), $Span.Minutes } else { '{0}m{1:00}s' -f $Span.Minutes, $Span.Seconds }
+}
+
+function Invoke-VpMakeMkvCon {
+    # Runs makemkvcon in robot mode (-r --progress=-same): PRGV lines drive a progress bar, messages go to the log;
+    # messages mentioning errors are shown as warnings.
+    param([string[]]$Arguments, [string]$Activity)
+    $operation = ''
+    & makemkvcon64 @Arguments 2>&1 | ForEach-Object {
+        $line = "$_"
+        if ($line -match '^PRGV:\d+,(\d+),(\d+)') {
+            if ([int]$Matches[2] -gt 0) {
+                $pct = [math]::Min(100, [int](100 * [int]$Matches[1] / [int]$Matches[2]))
+                Write-Progress -Id 1 -Activity $Activity -Status "$operation $pct%" -PercentComplete $pct
+            }
+        }
+        elseif ($line -match '^PRGC:\d+,\d+,"(.*)"$') { $operation = $Matches[1] }
+        elseif ($line -match '^PRGT:') { }
+        elseif ($line -match '^MSG:\d+,\d+,\d+,"((?:[^"\\]|\\.)*)"') {
+            $msg = $Matches[1] -replace '\\"', '"'
+            Write-VpLog "MakeMKV: $msg" -Level $(if ($msg -match '(?i)\berror\b|\bfail') { 'Warn' } else { 'Detail' })
+        }
+        elseif ($line) { Write-VpLog "MakeMKV: $line" }
+    }
+    Write-Progress -Id 1 -Activity $Activity -Completed
+}
+
+function Invoke-VpHandbrakeCli {
+    # Runs HandBrakeCLI with --json: progress blocks on stdout drive a progress bar, the encode log (stderr) goes to
+    # the log. The last log lines are kept for the warning if the encode fails.
+    param([string[]]$Arguments, [string]$Activity)
+    $block = $null; $name = $null
+    $script:HandbrakeTail = [Collections.Generic.Queue[string]]::new()
+    & HandBrakeCLI --json @Arguments 2>&1 | ForEach-Object {
+        if ($_ -is [Management.Automation.ErrorRecord]) {
+            $line = "$_"; if (!$line.Trim()) { return }; Write-VpLog "HandBrake: $line"
+            $script:HandbrakeTail.Enqueue($line); if ($script:HandbrakeTail.Count -gt 5) { [void]$script:HandbrakeTail.Dequeue() }
+            return
+        }
+        $line = "$_"
+        if ($null -eq $block) {
+            if ($line -match '^(\w+): \{$') { $name = $Matches[1]; $block = [Text.StringBuilder]::new("{`n") }
+            elseif ($line) { Write-VpLog "HandBrake: $line" }
+            return
+        }
+        if ($line -ne '}') { [void]$block.AppendLine($line); return }
+        [void]$block.Append('}'); $text = $block.ToString(); $block = $null
+        if ($name -ne 'Progress') { return }
+        $json = $text | ConvertFrom-Json
+        if ($json.State -eq 'WORKING') {
+            $w = $json.Working
+            $pct = [math]::Min(100, [math]::Round(100 * $w.Progress, 1))
+            $status = "$pct%"
+            if ($w.PassCount -gt 1) { $status = "pass $($w.Pass) of $($w.PassCount), $status" }
+            if ($w.RateAvg -gt 0) { $status += ", $([math]::Round($w.RateAvg, 1)) fps" }
+            if ($w.ETASeconds -gt 0) { $status += ", $(Format-VpDuration ([timespan]::FromSeconds($w.ETASeconds))) left" }
+            Write-Progress -Id 1 -Activity $Activity -Status $status -PercentComplete ([int]$pct)
+        }
+        elseif ($json.State -eq 'MUXING') { Write-Progress -Id 1 -Activity $Activity -Status 'Muxing' -PercentComplete 100 }
+    }
+    Write-Progress -Id 1 -Activity $Activity -Completed
+}
+#endregion
+
 <#
 .SYNOPSIS
 Synopsis
@@ -32,19 +150,18 @@ function Invoke-MakeMkv {
         [string]$DestinationDirectory = 'C:\Users\tony\Desktop\Video\_tmp\.rip\MakeMKV',
         [int]$MinLengthSeconds = 5,
         [switch]$NoDedupe,
-        [switch]$SkipUpdateCheck
+        [switch]$SkipUpdateCheck,
+        # Log file, or folder for an auto-named one; '' for none (see the Output and logging region)
+        [string]$LogFile = $script:DefaultLogDirectory
     )
 
     if (!$SkipUpdateCheck) { Confirm-VideoToolUpdate }
 
     if ($SourceDirectory -match "^([A-Za-z]{1}:)\\?$") {
-        Write-Host "Root drive path detected" -ForegroundColor Blue
         $driveInfoRaw = & makemkvcon64 -r --cache=1 info disc:9999 | Select-String "DRV:.*\`"$($matches.1)\`"$"
         $driveInfo = $driveInfoRaw -split ','
         $driveIndex = $driveInfo[0] -replace 'DRV:', ''
         $volumeName = $driveInfo[5] -replace '"', ''
-        Write-Host "Found drive index '$driveIndex'" -ForegroundColor Blue
-        Write-Host "Found volume name '$volumeName'" -ForegroundColor Blue
         $destinationFolderName = $volumeName
         $sourceArg += "disc:$driveIndex"
     }
@@ -52,6 +169,9 @@ function Invoke-MakeMkv {
         $sourceArg += "file:$SourceDirectory"
         $destinationFolderName = Split-Path $SourceDirectory.TrimEnd('\') -Leaf
     }
+    $vpLogFile = Resolve-VpLogFile $PSBoundParameters $LogFile "$destinationFolderName rip"
+    Write-VpLog "Ripping '$destinationFolderName' with MakeMKV" -Level Step
+    if ($driveIndex) { Write-VpLog "Drive index $driveIndex, volume name '$volumeName'" }
 
     $fullWorkingPath = (Join-Path $DestinationDirectory $destinationFolderName)
     if (Test-Path $fullWorkingPath) {
@@ -60,45 +180,50 @@ function Invoke-MakeMkv {
     }
     New-Item -Path $fullWorkingPath -ItemType Directory | Out-Null
 
-    Write-Host "Scanning disc titles" -ForegroundColor Blue
+    Write-Progress -Id 1 -Activity "Ripping '$destinationFolderName'" -Status 'Scanning disc titles'
     $titles = Get-MakeMkvTitle (& makemkvcon64 -r --cache=1 --minlength=0 info $sourceArg)
+    Write-Progress -Id 1 -Activity "Ripping '$destinationFolderName'" -Completed
 
     # --minlength must match the info scan above (0): MakeMKV renumbers titles when it filters them out, which would shift every title id
-    $baseArgs = '--decrypt', '--directio=true', '--cache=1024', '--minlength=0', 'mkv', '--progress=stdout', $sourceArg
+    $baseArgs = '-r', '--decrypt', '--directio=true', '--cache=1024', '--minlength=0', 'mkv', '--progress=-same', $sourceArg
     if ($titles) {
-        $selected = if ($NoDedupe) { $titles | Where-Object { $_.Seconds -ge $MinLengthSeconds } }
-                    else { Select-MakeMkvTitle $titles -MinLengthSeconds $MinLengthSeconds }
-        # @() keeps this a list of argument arrays when only one title is selected
-        $ripCommands = @($selected | ForEach-Object { , ($baseArgs + $_.Id + $fullWorkingPath) })
+        $selected = @(if ($NoDedupe) { $titles | Where-Object { $_.Seconds -ge $MinLengthSeconds } }
+                      else { Select-MakeMkvTitle $titles -MinLengthSeconds $MinLengthSeconds })
+        Write-VpLog "$($selected.Count) of $(@($titles).Count) titles to rip" -Level Info
+        $rips = @($selected | ForEach-Object { [pscustomobject]@{ Label = "title $($_.Id) ($([timespan]::FromSeconds($_.Seconds).ToString('h\:mm\:ss')))"; Args = $baseArgs + $_.Id + $fullWorkingPath } })
     }
     else {
-        Write-Warning "Could not read title list, ripping all titles"
-        $ripCommands = , ($baseArgs + 'all' + $fullWorkingPath)
+        Write-VpLog "Could not read title list, ripping all titles" -Level Warn
+        $rips = @([pscustomobject]@{ Label = 'all titles'; Args = $baseArgs + 'all' + $fullWorkingPath })
     }
 
-    $failedRips = 0
-    foreach ($ripArgs in $ripCommands) {
-        Write-Host "[COMMAND] makemkvcon64 $ripArgs" -ForegroundColor Green
-        if ($PSCmdlet.ShouldProcess("$ripArgs", "MakeMkvCon64")) {
-            & makemkvcon64 $ripArgs | Write-Host
+    $failedRips = 0; $n = 0
+    foreach ($rip in $rips) {
+        $n++
+        Write-VpLog "[COMMAND] makemkvcon64 $($rip.Args)"
+        if ($PSCmdlet.ShouldProcess("$($rip.Args)", "MakeMkvCon64")) {
+            $started = Get-Date
+            Invoke-VpMakeMkvCon $rip.Args -Activity "Ripping $($rip.Label) - $n of $($rips.Count)"
             if ($LASTEXITCODE -ne 0) {
-                Write-Error "makemkvcon64 exited with code $LASTEXITCODE for: $ripArgs"
+                Write-VpLog "makemkvcon64 exited with code $LASTEXITCODE for $($rip.Label)" -Level Warn
                 $failedRips++
             }
+            else { Write-VpLog "Ripped $($rip.Label) in $(Format-VpDuration ((Get-Date) - $started)) ($n of $($rips.Count))" -Level Info }
         }
     }
 
     # Not emitting the path stops a piped Invoke-Handbrake from encoding a partial rip
     if ($failedRips) {
-        throw "$failedRips rip(s) failed, see errors above. Files so far are in '$fullWorkingPath'"
+        throw "$failedRips rip(s) failed, see warnings above$(if ($vpLogFile) { " and the log ($vpLogFile)" }). Files so far are in '$fullWorkingPath'"
     }
     if (!$WhatIfPreference -and $selected) {
         $ripped = @(Get-ChildItem $fullWorkingPath -Filter *.mkv).Count
         if ($ripped -lt @($selected).Count) {
-            Write-Warning "Expected $(@($selected).Count) files but found $ripped in '$fullWorkingPath'"
+            Write-VpLog "Expected $(@($selected).Count) files but found $ripped in '$fullWorkingPath'" -Level Warn
         }
     }
 
+    Write-VpLog "Rip finished: $fullWorkingPath" -Level Done
     Write-Output $fullWorkingPath
 }
 
@@ -140,7 +265,7 @@ function Select-MakeMkvTitle {
     $kept = $Title | Group-Object { "$($_.Segments)|$($_.Seconds)|$($_.Bytes)" } | ForEach-Object {
         $winner, $rest = $_.Group | Sort-Object @{ Expression = 'Chapters'; Descending = $true }, Id
         foreach ($t in $rest) {
-            Write-Host "Skipping title $($t.Id) - duplicate of title $($winner.Id)" -ForegroundColor Blue
+            Write-VpLog "Skipping title $($t.Id) - duplicate of title $($winner.Id)"
         }
         $winner
     }
@@ -150,14 +275,14 @@ function Select-MakeMkvTitle {
     $kept = $kept | Where-Object {
         $isPlayAll = $_.Segments -match ',' -and !($_.Segments -split ',' | Where-Object { $_ -notin $singleClips })
         if ($isPlayAll) {
-            Write-Host "Skipping title $($_.Id) - plays clips $($_.Segments), each ripped as its own title" -ForegroundColor Blue
+            Write-VpLog "Skipping title $($_.Id) - plays clips $($_.Segments), each ripped as its own title"
         }
         !$isPlayAll
     }
 
     $kept | Where-Object {
         if ($_.Seconds -lt $MinLengthSeconds) {
-            Write-Host "Skipping title $($_.Id) - $($_.Seconds)s is under the $($MinLengthSeconds)s minimum" -ForegroundColor Blue
+            Write-VpLog "Skipping title $($_.Id) - $($_.Seconds)s is under the $($MinLengthSeconds)s minimum"
         }
         $_.Seconds -ge $MinLengthSeconds
     }
@@ -282,7 +407,9 @@ function Invoke-Handbrake {
         [int]$MinLengthMins,
         [int]$MaxLengthMins,
         [switch]$SkipUpdateCheck,
-        [switch]$SkipOcrSubtitles    # don't add SRT copies of English PGS subtitles (see Add-OcrSubtitle)
+        [switch]$SkipOcrSubtitles,   # don't add SRT copies of English PGS subtitles (see Add-OcrSubtitle)
+        # Log file, or folder for an auto-named one; '' for none (see the Output and logging region)
+        [string]$LogFile = $script:DefaultLogDirectory
     )
 
     if (!$SkipUpdateCheck) { Confirm-VideoToolUpdate }
@@ -295,10 +422,14 @@ function Invoke-Handbrake {
     }
     # https://handbrake.fr/docs/en/latest/cli/cli-options.html
     # https://handbrake.fr/docs/en/latest/technical/official-presets.html
-    $filesToProcess = @()
-    Get-ChildItem $SourceDirectory -Filter *.mkv | 
+    $vpLogFile = Resolve-VpLogFile $PSBoundParameters $LogFile "$sourceDirectoryName encode"
+    $sources = @(Get-ChildItem $SourceDirectory -Filter *.mkv)
+    Write-VpLog "Encoding '$sourceDirectoryName' with HandBrake ($($sources.Count) file(s))" -Level Step
+    $filesToProcess = @(); $n = 0
+    $sources |
         ForEach-Object {
-            Write-Host "Inspecting '$_'" -ForegroundColor Blue
+            $n++
+            Write-VpLog "Inspecting '$_'"
             
             $doAdd = $true
             if ($MinLengthMins -or $MaxLengthMins) {
@@ -312,7 +443,7 @@ function Invoke-Handbrake {
                     $doAdd = $false
                 }    
                 if (!$doAdd) {
-                    Write-Host "Skipping file - $($durationMinutes)m outside of target range" -ForegroundColor Blue
+                    Write-VpLog "Skipping '$($_.Name)' - $($durationMinutes)m outside of target range"
                 }
             }
             
@@ -320,7 +451,7 @@ function Invoke-Handbrake {
                 $numAudio = mediainfo --Inform='General;%AudioCount%' $_.FullName
                 if (!$numAudio) { $numAudio = 0 }
                 $audioLangs = (mediainfo --Inform='Audio;%Language%,' $_.FullName) -split ','
-                Write-Host "Found $numAudio audio tracks - $audioLangs" -ForegroundColor Blue
+                Write-VpLog "Found $numAudio audio tracks - $audioLangs"
                 
                 $includeAudioTracks = @()
                 #$includeAudioTracks = @(1) # always include the first track (usually will be the original language on foreign films)
@@ -343,7 +474,7 @@ function Invoke-Handbrake {
                 $numSubtitle = mediainfo --Inform='General;%TextCount%' $_.FullName
                 if (!$numSubtitle) { $numSubtitle = 0 }
                 $subtitleLangs = (mediainfo --Inform='Text;%Language%,' $_.FullName) -split ','
-                Write-Host "Found $numSubtitle subtitle tracks - $subtitleLangs" -ForegroundColor Blue
+                Write-VpLog "Found $numSubtitle subtitle tracks - $subtitleLangs"
     
                 # All subtitle tracks are kept, including ones with no language tag (which used to be dropped)
                 $includeSubtitleTracks = if ([int]$numSubtitle -gt 0) { @(1..[int]$numSubtitle) } else { @() }
@@ -354,11 +485,11 @@ function Invoke-Handbrake {
                 # MediaInfo reports no scan type for HEVC (UHD Blu-ray is progressive-only), so treat it as progressive.
                 # Otherwise only an explicit "Progressive" skips decomb; unknown/empty is treated as possibly interlaced.
                 $needsDecomb = -not ($scanType -eq 'Progressive' -or $videoFormat -eq 'HEVC')
-                Write-Host "Video $videoFormat, scan type '$scanType', bit depth '$bitDepth', HDR '$hdrFormat'" -ForegroundColor Blue
+                Write-VpLog "Video $videoFormat, scan type '$scanType', bit depth '$bitDepth', HDR '$hdrFormat'"
 
                 $fullDestinationDirectory = Join-Path $DestinationDirectory $sourceDirectoryName
                 if (!(Test-Path $fullDestinationDirectory)) {
-                    New-Item -Path $fullDestinationDirectory -ItemType Directory
+                    New-Item -Path $fullDestinationDirectory -ItemType Directory | Out-Null
                 }
                 $fullDestinationPath = Join-Path $fullDestinationDirectory $_.Name
         
@@ -393,7 +524,7 @@ function Invoke-Handbrake {
                     # All tracks kept; Atmos / 7.1 lossless passed through behind an AC3 5.1 default (see Get-HandbrakeAudioPlan)
                     $audioPlan = Get-HandbrakeAudioPlan $_.FullName
                     if ($audioPlan) {
-                        $audioPlan.Summary | ForEach-Object { Write-Host "  audio $_" -ForegroundColor Blue }
+                        $audioPlan.Summary | ForEach-Object { Write-VpLog "  audio $_" }
                         $handbrakeArgs += "--audio", $audioPlan.Tracks
                         $handbrakeArgs += "--aencoder", $audioPlan.Encoders
                         $handbrakeArgs += "--aname", $audioPlan.Names
@@ -422,17 +553,26 @@ function Invoke-Handbrake {
                     }
                 
                 $filesToProcess += $_.FullName
-                Write-Host "COMMAND: HandBrakeCLI $handbrakeArgs" -ForegroundColor Green
+                Write-VpLog "[COMMAND] HandBrakeCLI $handbrakeArgs"
                 if ($PSCmdlet.ShouldProcess("$handbrakeArgs", "HandBrakeCli")) {
-                    & HandBrakeCLI $handbrakeArgs
-                    if ($LASTEXITCODE -eq 0) { Copy-SubtitleFlag -Source $_.FullName -Output $fullDestinationPath }
+                    $started = Get-Date
+                    Write-VpLog "Encoding '$($_.Name)' ($n of $($sources.Count))" -Level Info
+                    Invoke-VpHandbrakeCli $handbrakeArgs -Activity "Encoding '$($_.Name)' - $n of $($sources.Count)"
+                    if ($LASTEXITCODE -eq 0) {
+                        $gb = { param($f) [math]::Round((Get-Item -LiteralPath $f).Length / 1GB, 2) }
+                        Write-VpLog "  done in $(Format-VpDuration ((Get-Date) - $started)): $(& $gb $_.FullName) GB -> $(& $gb $fullDestinationPath) GB" -Level Info
+                        Copy-SubtitleFlag -Source $_.FullName -Output $fullDestinationPath
+                    }
+                    else {
+                        Write-VpLog "HandBrakeCLI exited with code $LASTEXITCODE for '$($_.Name)'. Last log lines:`n$($script:HandbrakeTail -join "`n")" -Level Warn
+                    }
                     if ($LASTEXITCODE -eq 0 -and !$SkipOcrSubtitles) {
                         Add-OcrSubtitle $fullDestinationPath
                     }
                 }
             }
         }
-    Write-Host "Processed $($filesToProcess.Count) files" -ForegroundColor Blue
+    Write-VpLog "Processed $($filesToProcess.Count) file(s) into '$(Join-Path $DestinationDirectory $sourceDirectoryName)'" -Level Done
 }
 
 function Copy-SubtitleFlag {
@@ -442,7 +582,7 @@ function Copy-SubtitleFlag {
     $s = @((& mkvmerge -J $Source | ConvertFrom-Json).tracks | Where-Object type -eq 'subtitles')
     $o = @((& mkvmerge -J $Output | ConvertFrom-Json).tracks | Where-Object type -eq 'subtitles')
     if (!$s -or $s.Count -ne $o.Count) {
-        if ($s) { Write-Warning "Subtitle flags not copied: $($o.Count) subtitle tracks in output vs $($s.Count) in source" }
+        if ($s) { Write-VpLog "Subtitle flags not copied: $($o.Count) subtitle tracks in output vs $($s.Count) in source" -Level Warn }
         return
     }
     $editArgs = @()
@@ -452,7 +592,8 @@ function Copy-SubtitleFlag {
         if ($p.track_name) { $editArgs += '--set', "name=$($p.track_name)" }
     }
     $log = & mkvpropedit $Output @editArgs 2>&1
-    if ($LASTEXITCODE -ge 2) { Write-Warning "mkvpropedit failed: $($log | Select-Object -Last 2)" }
+    $log | ForEach-Object { Write-VpLog "mkvpropedit: $_" }
+    if ($LASTEXITCODE -ge 2) { Write-VpLog "mkvpropedit failed: $($log | Select-Object -Last 2)" -Level Warn }
     $global:LASTEXITCODE = 0
 }
 
@@ -517,24 +658,27 @@ function Invoke-ReencodeQueue {
         [string]$DestinationRoot = 'F:\tmp\reencode\done',
         [int]$Limit,                    # stop after this many movies have been encoded in this run
         [switch]$SkipOcrSubtitles,
-        [switch]$SkipUpdateCheck
+        [switch]$SkipUpdateCheck,
+        # Log file, or folder for an auto-named one; '' for none (see the Output and logging region)
+        [string]$LogFile = $script:DefaultLogDirectory
     )
     if (!$SkipUpdateCheck) { Confirm-VideoToolUpdate }
+    $vpLogFile = Resolve-VpLogFile $PSBoundParameters $LogFile 'reencode queue'
     $work = Join-Path $DestinationRoot '_inprogress'
     $movies = @(Get-ChildItem -LiteralPath $SourceRoot -Directory | Sort-Object Name)
     $results = @(); $count = 0
     foreach ($movie in $movies) {
         $doneDir = Join-Path $DestinationRoot $movie.Name
-        if (Test-Path -LiteralPath (Join-Path $doneDir 'reencode.json')) { Write-Host "Already done: $($movie.Name)" -ForegroundColor Blue; continue }
-        if ($Limit -and $count -ge $Limit) { Write-Host "Limit of $Limit reached" -ForegroundColor Blue; break }
+        if (Test-Path -LiteralPath (Join-Path $doneDir 'reencode.json')) { Write-VpLog "Already done: $($movie.Name)"; continue }
+        if ($Limit -and $count -ge $Limit) { Write-VpLog "Limit of $Limit reached" -Level Info; break }
         $sources = @(Get-ChildItem -LiteralPath $movie.FullName -Filter *.mkv -File)
-        if (!$sources) { Write-Warning "No MKV in $($movie.FullName)"; continue }
+        if (!$sources) { Write-VpLog "No MKV in $($movie.FullName)" -Level Warn; continue }
         if (!$PSCmdlet.ShouldProcess($movie.Name, 'Re-encode')) { continue }
         $count++
         $workDir = Join-Path $work $movie.Name
         if (Test-Path -LiteralPath $workDir) { Remove-Item -LiteralPath $workDir -Recurse -Force }   # left over from an interrupted run
         $started = Get-Date
-        Write-Host "=== [$count] $($movie.Name) - started $($started.ToString('HH:mm'))" -ForegroundColor Cyan
+        Write-VpLog "=== [$count] $($movie.Name) - started $($started.ToString('HH:mm'))" -Level Step
         $plans = @{}; foreach ($src in $sources) { $plans[$src.Name] = Get-HandbrakeAudioPlan $src.FullName }
         Invoke-Handbrake -SourceDirectory $movie.FullName -DestinationDirectory $work -SkipUpdateCheck -SkipOcrSubtitles:$SkipOcrSubtitles
 
@@ -546,8 +690,8 @@ function Invoke-ReencodeQueue {
         $minutes = [math]::Round(((Get-Date) - $started).TotalMinutes)
         $bad = @($files | Where-Object { $_.Problems })
         if ($bad) {
-            $bad | ForEach-Object { Write-Warning "$($movie.Name) / $($_.File): $($_.Problems -join '; ')" }
-            Write-Warning "Left in $workDir for inspection"
+            $bad | ForEach-Object { Write-VpLog "$($movie.Name) / $($_.File): $($_.Problems -join '; ')" -Level Warn }
+            Write-VpLog "Left in $workDir for inspection" -Level Warn
             $results += [pscustomobject]@{ Movie = $movie.Name; Status = 'FAILED'; SourceGB = ($files | Measure-Object SourceGB -Sum).Sum; OutputGB = ($files | Measure-Object OutputGB -Sum).Sum; Minutes = $minutes }
             continue
         }
@@ -557,7 +701,7 @@ function Invoke-ReencodeQueue {
         [pscustomobject]@{ Movie = $movie.Name; Finished = (Get-Date).ToString('s'); Minutes = $minutes; Files = $files } |
             ConvertTo-Json -Depth 4 | Set-Content -LiteralPath (Join-Path $doneDir 'reencode.json') -Encoding utf8
         $src = ($files | Measure-Object SourceGB -Sum).Sum; $out = ($files | Measure-Object OutputGB -Sum).Sum
-        Write-Host "=== Done: $($movie.Name) - $src GB -> $out GB ($([math]::Round(100 * (1 - $out / $src)))% smaller) in $minutes min" -ForegroundColor Green
+        Write-VpLog "=== Done: $($movie.Name) - $src GB -> $out GB ($([math]::Round(100 * (1 - $out / $src)))% smaller) in $minutes min" -Level Done
         $results += [pscustomobject]@{ Movie = $movie.Name; Status = 'OK'; SourceGB = $src; OutputGB = $out; Minutes = $minutes }
     }
     $results
@@ -688,18 +832,19 @@ function Invoke-SubtitleReview {
         [string]$LogPath
     )
     if (!(Get-Command claude -CommandType Application -ErrorAction SilentlyContinue)) {
-        Write-Warning "Claude Code ('claude') isn't on PATH; skipping subtitle review"
+        Write-VpLog "Claude Code ('claude') isn't on PATH; skipping subtitle review" -Level Warn
         return
     }
     $cues = @(Get-SrtCue (Get-Content -LiteralPath $Path -Raw -Encoding utf8))
-    if (!$cues) { Write-Warning "No cues found in '$Path'"; return }
+    if (!$cues) { Write-VpLog "No cues found in '$Path'" -Level Warn; return }
 
     # A list, not loop output: PowerShell unrolls a single batch into its cues, which sent each cue on its own
     $batches = [Collections.Generic.List[object]]::new()
     for ($i = 0; $i -lt $cues.Count; $i += $script:SubtitleReviewBatchSize) {
         $batches.Add(@($cues[$i..([Math]::Min($i + $script:SubtitleReviewBatchSize, $cues.Count) - 1)] | ForEach-Object { @{ id = $_.Id; text = $_.Text } }))
     }
-    Write-Host "Reviewing $($cues.Count) subtitles with Claude ($Model, $($batches.Count) batches)" -ForegroundColor Blue
+    Write-VpLog "Reviewing $($cues.Count) subtitles with Claude ($Model, $($batches.Count) batches)"
+    Write-Progress -Id 2 -Activity "Proofreading $($cues.Count) subtitles with Claude" -Status "$($batches.Count) batch(es) of up to $script:SubtitleReviewBatchSize cues"
 
     $prompt = $script:SubtitleReviewPrompt; $schema = $script:SubtitleReviewSchema
     $runDir = Join-Path $env:TEMP 'fmVideoProcessing\review'   # neutral working folder (no project CLAUDE.md)
@@ -712,7 +857,8 @@ function Invoke-SubtitleReview {
         if (!$r -or $r.is_error -or !$r.structured_output) { [pscustomobject]@{ Error = "$($raw | Select-Object -Last 1)"; Corrections = @() } }
         else { [pscustomobject]@{ Error = $null; Corrections = @($r.structured_output.corrections) } }
     }
-    foreach ($e in $results | Where-Object Error) { Write-Warning "A review batch failed: $($e.Error)" }
+    Write-Progress -Id 2 -Activity "Proofreading $($cues.Count) subtitles with Claude" -Completed
+    foreach ($e in $results | Where-Object Error) { Write-VpLog "A review batch failed: $($e.Error)" -Level Warn }
 
     $byId = @{}; foreach ($c in $cues) { $byId[$c.Id] = $c }
     $count = { param($s, $p) ([regex]::Matches($s, [regex]::Escape($p))).Count }
@@ -761,7 +907,7 @@ function Invoke-SubtitleReview {
         }
         Add-Content -LiteralPath $LogPath $log -Encoding utf8
     }
-    Write-Host "  $($applied.Count) corrections applied, $($changes.Count - $applied.Count) rejected" -ForegroundColor Blue
+    Write-VpLog "    proofread: $($applied.Count) corrected, $($changes.Count - $applied.Count) rejected" -Level Info
     $changes
 }
 
@@ -772,7 +918,7 @@ OCRs English image subtitles (PGS or VobSub) to SRT and adds them to the MKV, so
 .DESCRIPTION
 For each MKV: extracts the English PGS/VobSub tracks (mkvextract), OCRs them with Subtitle Edit's nOCR engine
 (seconv), applies OCR error fixes, drops cues the OCR couldn't read at all (mostly '*'), proofreads the result with Claude Code (Invoke-SubtitleReview; skip with
--SkipReview, changes logged to '<name>.subtitle-review.txt' next to the MKV), then remuxes (mkvmerge). Original PGS
+-SkipReview, changes logged to '<name>.subtitle-review.txt' in the log folder), then remuxes (mkvmerge). Original PGS
 tracks are kept. For full-height 4K the SRT tracks go ahead of the original subtitles and the first full SRT is the
 default; otherwise the original English PGS stay first with their default, followed by the SRTs (-DefaultSubtitle). Files that already have an
 English text subtitle are skipped unless -Force. Files on network paths are processed in -WorkDirectory and
@@ -798,20 +944,24 @@ function Add-OcrSubtitle {
         # 2100 px), where Plex on Xbox freezes burning PGS in; otherwise the original PGS stays default and first, as
         # the disc intended (styling, positioning), and the SRT is an alternative after it.
         [ValidateSet('Auto', 'Srt', 'Pgs')]
-        [string]$DefaultSubtitle = 'Auto'
+        [string]$DefaultSubtitle = 'Auto',
+        # Log file, or folder for an auto-named one; '' for none (see the Output and logging region). Subtitle review
+        # files ('<name>.subtitle-review.txt') go in the same folder.
+        [string]$LogFile = $script:DefaultLogDirectory
     )
     begin {
+        $vpLogFile = Resolve-VpLogFile $PSBoundParameters $LogFile 'subtitles'
         $ocrDb = Join-Path $env:APPDATA 'Subtitle Edit\Ocr\Latin.nocr'
         $dictionaries = Join-Path $env:APPDATA 'Subtitle Edit\Dictionaries'
         $ocrArgs = if (Test-Path $ocrDb) { "--ocr-engine:nocr", "--ocr-db:$ocrDb" }
         else {
-            Write-Warning "nOCR database not found ($ocrDb; run Subtitle Edit once to create it). Using Tesseract, which loses italics and music notes."
+            Write-VpLog "nOCR database not found ($ocrDb; run Subtitle Edit once to create it). Using Tesseract, which loses italics and music notes." -Level Warn
             "--ocr-engine:tesseract", "--ocr-language:eng"
         }
         $fceArgs = if (Test-Path $dictionaries) {
             "--fix-common-errors-rules:$script:OcrFceRules", "--fce-language:en", "--dictionary-folder:$dictionaries"
         }
-        else { Write-Warning "Subtitle Edit dictionaries not found ($dictionaries); skipping OCR error fixes" }
+        else { Write-VpLog "Subtitle Edit dictionaries not found ($dictionaries); skipping OCR error fixes" -Level Warn }
     }
     process {
         $files = foreach ($p in $Path) {
@@ -819,9 +969,9 @@ function Add-OcrSubtitle {
             else { Get-Item -LiteralPath $p }
         }
         foreach ($file in $files) {
-            Write-Host "Inspecting '$($file.FullName)'" -ForegroundColor Blue
+            Write-VpLog "Inspecting '$($file.FullName)'"
             $info = mkvmerge -J $file.FullName | ConvertFrom-Json
-            if ($LASTEXITCODE -ge 2) { Write-Warning "mkvmerge can't read '$($file.FullName)': $($info.errors)"; continue }
+            if ($LASTEXITCODE -ge 2) { Write-VpLog "mkvmerge can't read '$($file.FullName)': $($info.errors)" -Level Warn; continue }
 
             $subs = @($info.tracks | Where-Object type -eq 'subtitles')
             $english = @($subs | Where-Object { $_.properties.language -in 'eng', 'en' -or $_.properties.language_ietf -like 'en*' })
@@ -829,9 +979,10 @@ function Add-OcrSubtitle {
             $englishText = @($english | Where-Object { $_.properties.codec_id -like 'S_TEXT/*' -and !$_.properties.forced_track })
             # image subtitles: PGS (Blu-ray) or VobSub (DVD)
             $englishImage = @($english | Where-Object { $_.properties.codec_id -in 'S_HDMV/PGS', 'S_VOBSUB' })
-            if (!$englishImage) { Write-Host "No English PGS/VobSub subtitles - skipping" -ForegroundColor Blue; continue }
-            if ($englishText -and !$Force) { Write-Host "Already has English text subtitles - skipping (use -Force to add anyway)" -ForegroundColor Blue; continue }
+            if (!$englishImage) { Write-VpLog "No English PGS/VobSub subtitles - skipping"; continue }
+            if ($englishText -and !$Force) { Write-VpLog "Already has English text subtitles - skipping (use -Force to add anyway)"; continue }
             if (!$PSCmdlet.ShouldProcess($file.FullName, "OCR $($englishImage.Count) English image subtitle track(s) to SRT and remux")) { continue }
+            Write-VpLog "Subtitles for '$($file.Name)': OCR of $($englishImage.Count) English image track(s)" -Level Info
 
             $work = Join-Path $WorkDirectory ([guid]::NewGuid().ToString('n').Substring(0, 8))
             New-Item -ItemType Directory -Path $work -Force | Out-Null
@@ -840,7 +991,7 @@ function Add-OcrSubtitle {
                 $isNetwork = $file.FullName -like '\\*' -or ((Get-PSDrive $file.PSDrive.Name -ErrorAction SilentlyContinue).DisplayRoot -like '\\*')
                 $source = $file.FullName
                 if ($isNetwork) {
-                    Write-Host "Copying to local work folder" -ForegroundColor Blue
+                    Write-VpLog "Copying to local work folder"
                     $source = Join-Path $work $file.Name
                     Copy-Item -LiteralPath $file.FullName -Destination $source
                 }
@@ -853,14 +1004,22 @@ function Add-OcrSubtitle {
                 $forcedPath = Join-Path $work 'forced.srt'
                 if ($forcedText) { $extract += "$($forcedText.id):$forcedPath" }
                 $log = mkvextract $source tracks @extract 2>&1
+                $log | Where-Object { "$_" -notmatch '^Progress: \d+%' } | ForEach-Object { Write-VpLog "mkvextract: $_" }
                 if ($LASTEXITCODE -ge 2) { throw "mkvextract failed ($LASTEXITCODE): $($log | Select-Object -Last 3)" }
 
                 $srts = foreach ($track in $englishImage) {
                     $out = Join-Path $work "ocr$($track.id)"
-                    Write-Host "OCR track $($track.id) $($track.properties.track_name)" -ForegroundColor Blue
-                    seconv (Join-Path $work "track$($track.id).$(if (& $isVobSub $track) { 'idx' } else { 'sup' })") subrip @ocrArgs @fceArgs "--output-folder:$out" --overwrite | Out-Null
+                    $trackLabel = "track $($track.id)$(if ($track.properties.track_name) { " ($($track.properties.track_name))" })"
+                    $activity = "OCR of subtitle $trackLabel"
+                    Write-Progress -Id 2 -Activity $activity -Status 'Starting'
+                    seconv (Join-Path $work "track$($track.id).$(if (& $isVobSub $track) { 'idx' } else { 'sup' })") subrip @ocrArgs @fceArgs "--output-folder:$out" --overwrite 2>&1 | ForEach-Object {
+                        $line = "$_"
+                        if ($line -match '(\d{1,3})%') { Write-Progress -Id 2 -Activity $activity -Status "$($Matches[1])%" -PercentComplete ([math]::Min(100, [int]$Matches[1])) }
+                        elseif ($line.Trim()) { Write-VpLog "seconv: $($line.Trim())" }
+                    }
+                    Write-Progress -Id 2 -Activity $activity -Completed
                     $srt = Get-ChildItem $out -Filter *.srt -ErrorAction SilentlyContinue | Select-Object -First 1
-                    if (!$srt) { Write-Warning "OCR produced nothing for track $($track.id)"; continue }
+                    if (!$srt) { Write-VpLog "OCR produced nothing for track $($track.id)" -Level Warn; continue }
 
                     $text = Get-Content $srt.FullName -Raw -Encoding utf8
                     foreach ($pattern in $script:OcrTextFixes.Keys) { $text = [regex]::Replace($text, $pattern, $script:OcrTextFixes[$pattern]) }
@@ -874,18 +1033,18 @@ function Add-OcrSubtitle {
                     if ($junk) {
                         $i = 0
                         $text = ($kept | ForEach-Object { $i++; "$i`r`n$($_.Timing)`r`n$($_.Text -replace "`n", "`r`n")`r`n" }) -join "`r`n"
-                        Write-Host "  dropped $($junk.Count) unreadable cue(s)" -ForegroundColor Yellow
+                        Write-VpLog "    dropped $($junk.Count) unreadable cue(s)" -Level Info
                     }
                     Set-Content $srt.FullName $text -Encoding utf8 -NoNewline
                     $cues = ([regex]::Matches($text, '(?m)^\d+\r?\n\d\d:\d\d')).Count
-                    if ($cues -eq 0) { Write-Warning "No subtitles recognised in track $($track.id)"; continue }
-                    Write-Host "  $cues subtitles" -ForegroundColor Blue
+                    if ($cues -eq 0) { Write-VpLog "No subtitles recognised in track $($track.id)" -Level Warn; continue }
+                    Write-VpLog "  ${trackLabel}: $cues cues" -Level Info
                     Add-Content $reviewLog "== Track $($track.id) $($track.properties.track_name)" -Encoding utf8
                     if ($junk) { Add-Content $reviewLog "Dropped $($junk.Count) unreadable cue(s) at: $(($junk | ForEach-Object { ($_.Timing -split ' ')[0] }) -join ', ')" -Encoding utf8 }
                     if ($forcedText -and !$track.properties.forced_track) {
                         $fromForced = @(Set-SrtForcedText $srt.FullName $forcedPath)
                         if ($fromForced) {
-                            Write-Host "  $($fromForced.Count) cues taken from the forced text track" -ForegroundColor Blue
+                            Write-VpLog "    $($fromForced.Count) cues taken from the forced text track" -Level Info
                             Add-Content $reviewLog "Taken from the forced text track ($($fromForced.Count) cues):" -Encoding utf8
                             $fromForced | ForEach-Object { Add-Content $reviewLog "#$($_.Id)  $($_.Timing)`n  - $($_.Old -replace "`n", ' / ')`n  + $($_.New -replace "`n", ' / ')" -Encoding utf8 }
                         }
@@ -909,7 +1068,7 @@ function Add-OcrSubtitle {
                     $label = if ($isCommentary) { 'Commentary' } elseif ($isSdh) { 'SDH' }
                     $srt | Add-Member -NotePropertyName Commentary -NotePropertyValue ([bool]$isCommentary)
                     $srt | Add-Member -NotePropertyName Label -NotePropertyValue $label
-                    if ($label) { Write-Host "  track $($srt.Track.id) looks like $label" -ForegroundColor Blue }
+                    if ($label) { Write-VpLog "  track $($srt.Track.id) looks like $label" -Level Info }
                 }
 
                 # Which subtitle is the default (see -DefaultSubtitle)
@@ -919,7 +1078,7 @@ function Add-OcrSubtitle {
                 $srtDefault = $DefaultSubtitle -eq 'Srt' -or ($DefaultSubtitle -eq 'Auto' -and $height -gt 2100)
                 # PGS default: the original of the first full (not forced, not commentary) SRT
                 $pgsDefault = if (!$srtDefault) { ($srts | Where-Object { !$_.Track.properties.forced_track -and !$_.Commentary } | Select-Object -First 1).Track }
-                Write-Host "Default subtitle: $(if ($forcedText) { 'forced English text track' } elseif ($srtDefault) { 'new SRT' } elseif ($pgsDefault) { "original PGS (track $($pgsDefault.id))" } else { 'none' }) - video $height px tall" -ForegroundColor Blue
+                Write-VpLog "  default subtitle: $(if ($forcedText) { 'forced English text track' } elseif ($srtDefault) { 'new SRT' } elseif ($pgsDefault) { "original PGS (track $($pgsDefault.id))" } else { 'none' }) - video $height px tall" -Level Info
 
                 # Remux. A forced English text track (foreign dialogue in an English film) is always the default, so
                 # players show it without subtitles being switched on. Otherwise the default is the first full new SRT
@@ -957,19 +1116,28 @@ function Add-OcrSubtitle {
                 $order += $rest | ForEach-Object { "0:$($_.id)" }
                 $mergeArgs += '--track-order', ($order -join ',')
 
-                $log = mkvmerge @mergeArgs 2>&1
+                $activity = "Remuxing '$($file.Name)' with the new subtitles"
+                $log = @(mkvmerge @mergeArgs 2>&1 | ForEach-Object {
+                        $line = "$_"
+                        if ($line -match '^Progress: (\d+)%') { Write-Progress -Id 2 -Activity $activity -Status "$($Matches[1])%" -PercentComplete ([int]$Matches[1]) }
+                        elseif ($line.Trim()) { $line; Write-VpLog "mkvmerge: $line" }
+                    })
+                Write-Progress -Id 2 -Activity $activity -Completed
                 if ($LASTEXITCODE -ge 2) { throw "mkvmerge failed ($LASTEXITCODE): $($log | Select-String 'Error' | Select-Object -First 3)" }
                 $newTracks = @((mkvmerge -J $output | ConvertFrom-Json).tracks).Count
                 if ($newTracks -ne $info.tracks.Count + @($srts).Count) { throw "Remuxed file has $newTracks tracks, expected $($info.tracks.Count + @($srts).Count)" }
 
-                Write-Host "Replacing original with remuxed file" -ForegroundColor Blue
+                Write-Progress -Id 2 -Activity "Replacing '$($file.Name)' with the remuxed file" -Status 'Copying'
                 Copy-Item -LiteralPath $output -Destination $file.FullName -Force
+                Write-Progress -Id 2 -Activity "Replacing '$($file.Name)' with the remuxed file" -Completed
                 if (Test-Path $reviewLog) {
-                    Copy-Item -LiteralPath $reviewLog -Destination (Join-Path $file.DirectoryName "$($file.BaseName).subtitle-review.txt") -Force
+                    $reviewCopy = Join-Path (Get-VpLogDirectory) "$(Get-Date -Format 'yyyyMMdd-HHmmss') $($file.BaseName).subtitle-review.txt"
+                    Copy-Item -LiteralPath $reviewLog -Destination $reviewCopy -Force
+                    Write-VpLog "Subtitle review: $reviewCopy"
                 }
-                Write-Host "Added $(@($srts).Count) SRT track(s) to '$($file.Name)'" -ForegroundColor Green
+                Write-VpLog "  added $(@($srts).Count) SRT track(s)" -Level Done
             }
-            catch { Write-Warning "OCR subtitles failed for '$($file.FullName)': $_" }
+            catch { Write-VpLog "OCR subtitles failed for '$($file.FullName)': $_" -Level Warn }
             finally { Remove-Item -LiteralPath $work -Recurse -Force -ErrorAction SilentlyContinue }
         }
     }

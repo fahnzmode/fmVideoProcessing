@@ -24,6 +24,16 @@ Every tool is called by name from `PATH` (no aliases), so they work the same fro
 
 `Invoke-MakeMkv` and `Invoke-Handbrake` check (at most once a day) whether any tool is missing from `PATH` or has a newer release, and prompt to update now, show the commands, skip for the day, or cancel. Pass `-SkipUpdateCheck` to bypass, or run `Get-VideoToolStatus` / `Confirm-VideoToolUpdate -Force` manually.
 
+## Output and logs
+
+The terminal shows one line per step (rip, encode, OCR, proofread, remux) with progress bars for the long-running tools; warnings still show there. The tools' own output (MakeMKV messages, HandBrake's encode log including the x265 settings, seconv, mkvmerge) and per-file details go to a log file, and to the terminal too with `-Verbose`.
+
+Logs go to `%TEMP%\fmVideoProcessing\logs` by default (one per command run, e.g. `20261216-180118 Dogma (1999) encode.log`), which Windows' temp-file cleanup offers to clear. Subtitle review files (`<name>.subtitle-review.txt`) go next to the log instead of next to the MKV. `Invoke-MakeMkv`, `Invoke-Handbrake`, `Add-OcrSubtitle` and `Invoke-ReencodeQueue` take `-LogFile <file or folder>` to log elsewhere, or `-LogFile ''` for no log. To turn logging off for a whole session (e.g. in your profile):
+
+```powershell
+$PSDefaultParameterValues['*:LogFile'] = ''
+```
+
 ## Subtitles
 
 Plex on Xbox can't draw PGS (Blu-ray image) subtitles: it asks the server to burn them in, which forces a full transcode and hangs on full-height (2160 px) 4K. `Invoke-Handbrake` therefore runs `Add-OcrSubtitle` on each encode (skip with `-SkipOcrSubtitles`): English PGS tracks (and DVD VobSub ones) are OCR'd to SRT (Subtitle Edit nOCR + OCR error fixes, dropping cues the OCR couldn't read at all) and added; the image tracks are kept. Which one is the default (`-DefaultSubtitle`, `Auto` by default):
