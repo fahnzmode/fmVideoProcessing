@@ -2,7 +2,17 @@
 
 PowerShell module wrapping MakeMKV, HandBrakeCLI, MediaInfo, MKVToolNix and Subtitle Edit for ripping and re-encoding discs.
 
-`Invoke-MakeMkv | Invoke-Handbrake`
+```powershell
+Invoke-DiscRip                                            # the disc in D:
+Invoke-DiscRip -Title 'Thriller A Cruel Picture (1973)'   # when the disc isn't in TheDiscDB and its volume name says little
+```
+
+`Invoke-DiscRip` runs the four steps in turn, each of which can also be run on its own (or piped, `Invoke-MakeMkv | Invoke-Handbrake | Add-OcrSubtitle -PassThru | Rename-DiscExtra`):
+
+1. `Invoke-MakeMkv`: rips the disc's titles (skipping duplicate playlists and "play all" titles) and records the disc in `disc.json`
+2. `Invoke-Handbrake`: encodes them (see [Audio](#audio) and [Re-encoding](#re-encoding-existing-rips) for the settings)
+3. `Add-OcrSubtitle`: adds SRT versions of the English image subtitles ([Subtitles](#subtitles); skip with `-SkipOcrSubtitles`)
+4. `Rename-DiscExtra`: names the film and its extras and moves them into a Plex movie folder, after you confirm ([Naming](#naming-the-film-and-its-extras); skip with `-SkipRename`)
 
 ## Tools
 
@@ -16,7 +26,7 @@ Every tool is called by name from `PATH` (no aliases), so they work the same fro
 | MKVToolNix | `mkvmerge`, `mkvextract` | winget `MoritzBunkus.MKVToolNix` |
 | Tesseract | `tesseract` | winget `UB-Mannheim.TesseractOCR` |
 | Subtitle Edit CLI | `seconv` | GitHub release `SubtitleEdit/subtitleedit` (`SeConv-Windows-x64.zip`, not on winget) |
-| FFmpeg | `ffmpeg`, `ffprobe` | winget `Gyan.FFmpeg` (not used by the module; kept on the same update path) |
+| FFmpeg | `ffmpeg` | winget `Gyan.FFmpeg` (frames for `Rename-DiscExtra`) |
 
 `Install-VideoTool *` installs/upgrades everything and adds install folders that the installers leave off `PATH` (MakeMKV, MKVToolNix, Tesseract, seconv) to the user `PATH`. `Add-OcrSubtitle` also uses the nOCR database and dictionaries that the Subtitle Edit app (winget `Nikse.SubtitleEdit`) creates under `%APPDATA%\Subtitle Edit`.
 
@@ -28,7 +38,7 @@ Every tool is called by name from `PATH` (no aliases), so they work the same fro
 
 The terminal shows one line per step (rip, encode, OCR, proofread, remux) with progress bars for the long-running tools; warnings still show there. The tools' own output (MakeMKV messages, HandBrake's encode log including the x265 settings, seconv, mkvmerge) and per-file details go to a log file, and to the terminal too with `-Verbose`.
 
-Logs go to `%TEMP%\fmVideoProcessing\logs` by default (one per command run, e.g. `20261216-180118 Dogma (1999) encode.log`), which Windows' temp-file cleanup offers to clear. Subtitle review files (`<name>.subtitle-review.txt`) go next to the log instead of next to the MKV. `Invoke-MakeMkv`, `Invoke-Handbrake`, `Add-OcrSubtitle` and `Invoke-ReencodeQueue` take `-LogFile <file or folder>` to log elsewhere, or `-LogFile ''` for no log. To turn logging off for a whole session (e.g. in your profile):
+Logs go to `%TEMP%\fmVideoProcessing\logs` by default (one per command run, e.g. `20261216-180118 Dogma (1999) encode.log`), which Windows' temp-file cleanup offers to clear. Subtitle review files (`<name>.subtitle-review.txt`) go next to the log instead of next to the MKV. Every command takes `-LogFile <file or folder>` to log elsewhere, or `-LogFile ''` for no log. To turn logging off for a whole session (e.g. in your profile):
 
 ```powershell
 $PSDefaultParameterValues['*:LogFile'] = ''
@@ -36,7 +46,7 @@ $PSDefaultParameterValues['*:LogFile'] = ''
 
 ## Subtitles
 
-Plex on Xbox can't draw PGS (Blu-ray image) subtitles: it asks the server to burn them in, which forces a full transcode and hangs on full-height (2160 px) 4K. `Invoke-Handbrake` therefore runs `Add-OcrSubtitle` on each encode (skip with `-SkipOcrSubtitles`): English PGS tracks (and DVD VobSub ones) are OCR'd to SRT (Subtitle Edit nOCR + OCR error fixes, dropping cues the OCR couldn't read at all) and added; the image tracks are kept. Which one is the default (`-DefaultSubtitle`, `Auto` by default):
+Plex on Xbox can't draw PGS (Blu-ray image) subtitles: it asks the server to burn them in, which forces a full transcode and hangs on full-height (2160 px) 4K. `Invoke-DiscRip` and `Invoke-ReencodeQueue` therefore run `Add-OcrSubtitle` on each encode (skip with `-SkipOcrSubtitles`): English PGS tracks (and DVD VobSub ones) are OCR'd to SRT (Subtitle Edit nOCR + OCR error fixes, dropping cues the OCR couldn't read at all) and added; the image tracks are kept. Which one is the default (`-DefaultSubtitle`, `Auto` by default):
 
 - **Full-height 4K (over 2100 px tall):** the SRT goes ahead of the original subtitles and is the default.
 - **Everything else (1080p, letterboxed 4K):** burning PGS in works there, so the original PGS stays first and default, as the disc intended (styling, positioning), with the SRT right after it as an alternative.
@@ -47,7 +57,7 @@ It can also be run on existing files:
 Add-OcrSubtitle '\\plex-svr\Media\Video\Movies\Some Movie (2020)' -Recurse
 ```
 
-The OCR output is then proofread by Claude Code running headless (`claude -p`, no tools, Sonnet by default; uses your Claude login). It fixes clear OCR misreads only (commas read as periods, `l`/`I`, broken apostrophes) and never touches timings. A correction is applied only if it keeps the cue's line breaks, italics and ♪ and changes just a few characters (case and spacing fixes don't count, since some disc fonts make OCR mix up `o`/`O`, `s`/`S`, `u`/`U` etc. and drop spaces throughout). Every applied or rejected change is written to `<name>.subtitle-review.txt` next to the MKV. Skip with `-SkipReview`; choose the model with `-ReviewModel`; run it on any SRT with `Invoke-SubtitleReview`. If `claude` isn't on `PATH` the review is skipped with a warning.
+The OCR output is then proofread by Claude Code running headless (`claude -p`, no tools, Sonnet by default; uses your Claude login). It fixes clear OCR misreads only (commas read as periods, `l`/`I`, broken apostrophes) and never touches timings. A correction is applied only if it keeps the cue's line breaks, italics and ♪ and changes just a few characters (case and spacing fixes don't count, since some disc fonts make OCR mix up `o`/`O`, `s`/`S`, `u`/`U` etc. and drop spaces throughout). Every applied or rejected change is written to `<name>.subtitle-review.txt` next to the log. Skip with `-SkipReview`; choose the model with `-ReviewModel`; run it on any SRT with `Invoke-SubtitleReview`. If `claude` isn't on `PATH` the review is skipped with a warning.
 
 A forced-only English text track (e.g. alien-language dialogue) doesn't count as existing English subtitles. HandBrake drops the forced/default flags and names of the subtitle tracks it copies, so `Invoke-Handbrake` copies them back from the source after encoding.
 
@@ -60,6 +70,21 @@ New SRT tracks are labeled, and so are their unnamed PGS originals:
 
 - **Commentary:** under 20% of cues start with the film's dialogue cues. Commentary tracks are never made the default.
 - **SDH:** sound descriptions in brackets in over 3% of cues.
+
+## Naming the film and its extras
+
+`Rename-DiscExtra` turns a folder of encoded titles (`MARTYRS - 4K_t05.mkv`, ...) into a Plex movie folder: `Martyrs (2008)\Martyrs (2008).2160p.mkv` plus the extras in Plex's local-extras folders (`Behind the Scenes`, `Deleted Scenes`, `Featurettes`, `Interviews`, `Scenes`, `Shorts`, `Trailers`, `Other`). Names come from, in order:
+
+1. **[TheDiscDB](https://thediscdb.com)**, a community database of what each title on a disc is. `Invoke-MakeMkv` records the disc's identifiers (the ones TheDiscDB's contribute page computes) and each title's source playlist in `disc.json`, which `Invoke-Handbrake` carries along, so a known disc is matched exactly. It also logs at rip time whether TheDiscDB knows the disc. Older rips without `disc.json` are found by title search and matched by runtime.
+2. **[DVDCompare](https://www.dvdcompare.net)**: every release of the film, with its extras and their runtimes.
+3. **Frames** (ffmpeg) of every title TheDiscDB doesn't name. Disc menus are worth having: they often list the extras by name, in order.
+
+Claude Code (headless, Sonnet by default, `-Model`) weighs all of it and proposes the plan, which is shown and saved as JSON next to the log. Nothing moves until you confirm (`-Force` skips the question, `-WhatIf` only shows the plan). To change names, edit the saved plan and apply it with `-PlanFile`.
+
+- The film is `<Title (Year)>.mkv`, with `.2160p` for 4K and `{edition-<Cut>}` for a different cut. When the Plex library (`-LibraryPath`, `M:\Video\Movies` by default) already has the film, its folder's spelling and its extras' names are reused, so a new copy of an extra replaces the old one.
+- Warnings, logos and menu loops go to `_junk\<movie>`; anything uncertain (and duplicates, such as a 1080p copy of the film on a bonus disc) to `_check\<movie>` under its original name. Nothing is deleted, and every move is logged.
+- Several discs of one film: name them together, `Rename-DiscExtra .\VS396A, .\VS396B -Title 'Thriller A Cruel Picture (1973)'`, or one at a time with the same `-Title`.
+- `disc.json` ends up in the log folder. Together with the plan, it records which title is what, which helps when you contribute a disc TheDiscDB doesn't have yet.
 
 ## Audio
 

@@ -158,6 +158,7 @@ function Invoke-MakeMkv {
     if (!$SkipUpdateCheck) { Confirm-VideoToolUpdate }
 
     if ($SourceDirectory -match "^([A-Za-z]{1}:)\\?$") {
+        $discRoot = "$($Matches[1])\"
         $driveInfoRaw = & makemkvcon64 -r --cache=1 info disc:9999 | Select-String "DRV:.*\`"$($matches.1)\`"$"
         $driveInfo = $driveInfoRaw -split ','
         $driveIndex = $driveInfo[0] -replace 'DRV:', ''
@@ -168,6 +169,7 @@ function Invoke-MakeMkv {
     else {
         $sourceArg += "file:$SourceDirectory"
         $destinationFolderName = Split-Path $SourceDirectory.TrimEnd('\') -Leaf
+        $discRoot = $SourceDirectory
     }
     $vpLogFile = Resolve-VpLogFile $PSBoundParameters $LogFile "$destinationFolderName rip"
     Write-VpLog "Ripping '$destinationFolderName' with MakeMKV" -Level Step
@@ -181,8 +183,18 @@ function Invoke-MakeMkv {
     New-Item -Path $fullWorkingPath -ItemType Directory | Out-Null
 
     Write-Progress -Id 1 -Activity "Ripping '$destinationFolderName'" -Status 'Scanning disc titles'
-    $titles = Get-MakeMkvTitle (& makemkvcon64 -r --cache=1 --minlength=0 info $sourceArg)
+    $infoLines = @(& makemkvcon64 -r --cache=1 --minlength=0 info $sourceArg)
+    $titles = Get-MakeMkvTitle $infoLines
     Write-Progress -Id 1 -Activity "Ripping '$destinationFolderName'" -Completed
+
+    # Recorded in disc.json for Rename-DiscExtra: which playlist each MKV came from, and the disc's TheDiscDB identifiers
+    $discIds = Get-VpDiscId $discRoot
+    $discName = @($infoLines | Where-Object { $_ -match '^CINFO:2,\d+,"(.*)"$' } | ForEach-Object { $Matches[1] })[0]
+    if ($discIds) {
+        Write-VpLog "Disc identifiers: content hash $($discIds.ContentHash), disc id $($discIds.GlobalDiscId)"
+        $known = Get-VpTheDiscDbDisc $discIds.GlobalDiscId $discIds.ContentHash
+        Write-VpLog $(if ($known) { "TheDiscDB knows this disc: $($known.Movie), $($known.Release) / $($known.Disc)" } else { "Disc not in TheDiscDB" }) -Level Info
+    }
 
     # --minlength must match the info scan above (0): MakeMKV renumbers titles when it filters them out, which would shift every title id
     $baseArgs = '-r', '--decrypt', '--directio=true', '--cache=1024', '--minlength=0', 'mkv', '--progress=-same', $sourceArg
@@ -210,6 +222,19 @@ function Invoke-MakeMkv {
             }
             else { Write-VpLog "Ripped $($rip.Label) in $(Format-VpDuration ((Get-Date) - $started)) ($n of $($rips.Count))" -Level Info }
         }
+    }
+
+    if (!$WhatIfPreference -and $titles) {
+        $ripIds = @($selected | ForEach-Object Id)
+        [pscustomobject]@{
+            Volume       = $volumeName
+            DiscName     = $discName
+            Format       = $discIds.Format
+            ContentHash  = $discIds.ContentHash
+            GlobalDiscId = $discIds.GlobalDiscId
+            Ripped       = (Get-Date).ToString('s')
+            Titles       = @($titles | Select-Object Id, Name, Duration, Seconds, SourceFile, Segments, OutputFile, @{ n = 'Ripped'; e = { $_.Id -in $ripIds } })
+        } | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath (Join-Path $fullWorkingPath 'disc.json') -Encoding utf8
     }
 
     # Not emitting the path stops a piped Invoke-Handbrake from encoding a partial rip
@@ -245,11 +270,15 @@ function Get-MakeMkvTitle {
     foreach ($id in ($fields.Keys | Sort-Object)) {
         $f = $fields[$id]
         [pscustomobject]@{
-            Id       = $id
-            Seconds  = [int][TimeSpan]::Parse($f[9]).TotalSeconds
-            Bytes    = [int64]$f[11]
-            Chapters = [int]$f[8]
-            Segments = $f[26]   # source clip numbers, e.g. "7,2"
+            Id         = $id
+            Name       = $f[2]    # the disc's own name for the title, e.g. "SF_06_Unstoppable" (often empty)
+            Duration   = $f[9]
+            Seconds    = [int][TimeSpan]::Parse($f[9]).TotalSeconds
+            Bytes      = [int64]$f[11]
+            Chapters   = [int]$f[8]
+            SourceFile = $f[16]   # playlist (Blu-ray, e.g. "00800.mpls") or title set (DVD) it comes from
+            Segments   = $f[26]   # source clip numbers, e.g. "7,2"
+            OutputFile = $f[27]   # the MKV it is ripped to
         }
     }
 }
@@ -407,10 +436,11 @@ function Invoke-Handbrake {
         [int]$MinLengthMins,
         [int]$MaxLengthMins,
         [switch]$SkipUpdateCheck,
-        [switch]$SkipOcrSubtitles,   # don't add SRT copies of English PGS subtitles (see Add-OcrSubtitle)
         # Log file, or folder for an auto-named one; '' for none (see the Output and logging region)
         [string]$LogFile = $script:DefaultLogDirectory
     )
+    # Encodes only, and outputs the folder it encoded into: subtitles (Add-OcrSubtitle) and naming
+    # (Rename-DiscExtra) are separate steps, all run in turn by Invoke-DiscRip.
 
     if (!$SkipUpdateCheck) { Confirm-VideoToolUpdate }
 
@@ -566,13 +596,17 @@ function Invoke-Handbrake {
                     else {
                         Write-VpLog "HandBrakeCLI exited with code $LASTEXITCODE for '$($_.Name)'. Last log lines:`n$($script:HandbrakeTail -join "`n")" -Level Warn
                     }
-                    if ($LASTEXITCODE -eq 0 -and !$SkipOcrSubtitles) {
-                        Add-OcrSubtitle $fullDestinationPath
-                    }
                 }
             }
         }
-    Write-VpLog "Processed $($filesToProcess.Count) file(s) into '$(Join-Path $DestinationDirectory $sourceDirectoryName)'" -Level Done
+    $outputDirectory = Join-Path $DestinationDirectory $sourceDirectoryName
+    Write-VpLog "Processed $($filesToProcess.Count) file(s) into '$outputDirectory'" -Level Done
+    if (!$WhatIfPreference -and (Test-Path -LiteralPath $outputDirectory)) {
+        # MakeMKV's record of the disc, for Rename-DiscExtra
+        $sidecar = Join-Path $SourceDirectory 'disc.json'
+        if (Test-Path -LiteralPath $sidecar) { Copy-Item -LiteralPath $sidecar -Destination $outputDirectory -Force }
+        Write-Output $outputDirectory
+    }
 }
 
 function Copy-SubtitleFlag {
@@ -680,7 +714,8 @@ function Invoke-ReencodeQueue {
         $started = Get-Date
         Write-VpLog "=== [$count] $($movie.Name) - started $($started.ToString('HH:mm'))" -Level Step
         $plans = @{}; foreach ($src in $sources) { $plans[$src.Name] = Get-HandbrakeAudioPlan $src.FullName }
-        Invoke-Handbrake -SourceDirectory $movie.FullName -DestinationDirectory $work -SkipUpdateCheck -SkipOcrSubtitles:$SkipOcrSubtitles
+        Invoke-Handbrake -SourceDirectory $movie.FullName -DestinationDirectory $work -SkipUpdateCheck | Out-Null
+        if (!$SkipOcrSubtitles -and (Test-Path -LiteralPath $workDir)) { Add-OcrSubtitle $workDir }
 
         $files = foreach ($src in $sources) {
             $expected = if ($plans[$src.Name]) { @($plans[$src.Name].Tracks -split ',').Count } else { 0 }
@@ -945,6 +980,8 @@ function Add-OcrSubtitle {
         # the disc intended (styling, positioning), and the SRT is an alternative after it.
         [ValidateSet('Auto', 'Srt', 'Pgs')]
         [string]$DefaultSubtitle = 'Auto',
+        # Output the given paths when done, for the next command in a pipeline (e.g. Rename-DiscExtra)
+        [switch]$PassThru,
         # Log file, or folder for an auto-named one; '' for none (see the Output and logging region). Subtitle review
         # files ('<name>.subtitle-review.txt') go in the same folder.
         [string]$LogFile = $script:DefaultLogDirectory
@@ -1140,7 +1177,492 @@ function Add-OcrSubtitle {
             catch { Write-VpLog "OCR subtitles failed for '$($file.FullName)': $_" -Level Warn }
             finally { Remove-Item -LiteralPath $work -Recurse -Force -ErrorAction SilentlyContinue }
         }
+        if ($PassThru) { $Path }
     }
+}
+#endregion
+
+#region Naming and organizing extras
+<#
+Rename-DiscExtra names a disc's encoded titles and moves them into a Plex movie folder: the film as
+'<Movie (Year)>\<Movie (Year)>.mkv', extras in Plex's local-extras folders ($script:PlexExtraFolders). Sources:
+- TheDiscDB (thediscdb.com): the disc looked up by the identifiers Invoke-MakeMkv records in disc.json, titles matched
+  by source playlist; for older rips (no disc.json) found by title search and matched by runtime
+- DVDCompare (dvdcompare.net): the film's release listings, with each extra's runtime
+- frames of every title TheDiscDB doesn't name (ffmpeg contact sheets), including disc menus, which often list the extras
+Claude Code (headless, as for the subtitle review) weighs all of it and proposes a plan, which is shown and saved as
+JSON next to the log; nothing moves until it's confirmed. Warnings, logos and menu loops go to <root>\_junk\<movie>,
+anything doubtful to <root>\_check\<movie>, under their original names. Nothing is deleted; every move is logged.
+#>
+$script:PlexExtraFolders = 'Behind the Scenes', 'Deleted Scenes', 'Featurettes', 'Interviews', 'Scenes', 'Shorts', 'Trailers', 'Other'
+$script:TheDiscDbUrl = 'https://thediscdb.com'
+
+function Get-VpDiscId {
+    # TheDiscDB's identifiers for a disc (drive root or a folder with BDMV / VIDEO_TS), as its contribute page computes them:
+    # ContentHash = MD5 of the file sizes (int64 little-endian), in ordinal name order, of BDMV\STREAM\*.m2ts (Blu-ray, UHD)
+    # or VIDEO_TS\* (DVD); GlobalDiscId (Blu-ray) = SHA-1 of AACS\Unit_Key_RO.inf.
+    param([string]$Root)
+    if (!$Root) { return $null }
+    $format = 'Blu-ray'
+    $files = @(Get-ChildItem -LiteralPath (Join-Path $Root 'BDMV\STREAM') -Filter *.m2ts -File -ErrorAction SilentlyContinue)
+    if (!$files) { $format = 'DVD'; $files = @(Get-ChildItem -LiteralPath (Join-Path $Root 'VIDEO_TS') -File -ErrorAction SilentlyContinue) }
+    if (!$files) { return $null }
+    $names = [string[]]$files.Name
+    [Array]::Sort($names, [StringComparer]::Ordinal)
+    $sizes = @{}; foreach ($f in $files) { $sizes[$f.Name] = $f.Length }
+    $bytes = [IO.MemoryStream]::new()
+    foreach ($n in $names) { $bytes.Write([BitConverter]::GetBytes([int64]$sizes[$n]), 0, 8) }
+    $globalId = $null
+    $unitKey = Join-Path $Root 'AACS\Unit_Key_RO.inf'
+    if (Test-Path -LiteralPath $unitKey) {
+        try { $globalId = [Convert]::ToHexString([Security.Cryptography.SHA1]::HashData([IO.File]::ReadAllBytes($unitKey))) }
+        catch { Write-VpLog "Couldn't read $unitKey`: $_" }
+    }
+    [pscustomobject]@{ Format = $format; ContentHash = [Convert]::ToHexString([Security.Cryptography.MD5]::HashData($bytes.ToArray())); GlobalDiscId = $globalId }
+}
+
+function ConvertTo-VpSeconds([string]$Duration) {
+    if ($Duration -match '^\d+:\d\d:\d\d') { [int][timespan]::Parse($Matches[0]).TotalSeconds } else { 0 }
+}
+
+function Get-VpTheDiscDbDisc {
+    # Looks a disc up in TheDiscDB by its identifiers. Returns the film, release and the disc's titles, or $null.
+    param([string]$GlobalDiscId, [string]$ContentHash)
+    foreach ($p in @(if ($GlobalDiscId) { "discid/$GlobalDiscId" }; if ($ContentHash) { "dischash/$ContentHash" })) {
+        try { $r = @(Invoke-RestMethod "$script:TheDiscDbUrl/api/$p" -TimeoutSec 60 -ErrorAction Stop)[0] }
+        catch { Write-VpLog "TheDiscDB lookup $p`: $($_.Exception.Message)"; continue }
+        if (!$r.titles) { continue }
+        return [pscustomobject]@{
+            Match   = 'disc identifier'
+            Movie   = "$($r.media.title) ($($r.media.year))"
+            Release = $r.release.title
+            Disc    = $r.disc.name
+            Titles  = @($r.titles | ForEach-Object { [pscustomobject]@{ SourceFile = $_.source_file; Seconds = ConvertTo-VpSeconds $_.duration; Name = $_.item.title; Type = $_.item.type } })
+        }
+    }
+}
+
+function Get-VpTitleMatch {
+    # The TheDiscDB titles that are this file: same source playlist (when both are known) and runtime within 2 s
+    param($File, [object[]]$Titles)
+    $Titles | Where-Object { [math]::Abs($_.Seconds - $File.Seconds) -le 2 -and (!$File.SourceFile -or !$_.SourceFile -or $_.SourceFile -eq $File.SourceFile) }
+}
+
+function Find-VpTheDiscDbDisc {
+    # Finds a disc in TheDiscDB by film title and the runtimes of the files: the disc on which most of the files
+    # (a minute or longer) match a title's runtime, if that's at least 60% of them.
+    param([string]$Title, [object[]]$Files)
+    $term = ($Title -replace '\{[^}]*\}|\(\d{4}\)', '').Trim()
+    $ours = @($Files | Where-Object Seconds -ge 60)
+    if (!$term -or !$ours) { return $null }
+    $q = 'query($t: String!) { mediaItems(first: 10, where: { title: { contains: $t } }) { nodes { title year releases { title discs { name titles { sourceFile duration itemType item { title } } } } } } }'
+    try { $r = Invoke-RestMethod "$script:TheDiscDbUrl/graphql" -Method Post -ContentType 'application/json' -Body (@{ query = $q; variables = @{ t = $term } } | ConvertTo-Json -Compress) -TimeoutSec 60 -ErrorAction Stop }
+    catch { Write-VpLog "TheDiscDB search failed: $($_.Exception.Message)" -Level Warn; return $null }
+    $year = if ($Title -match '\((\d{4})\)') { [int]$Matches[1] }
+    $best = $null; $bestScore = 0
+    foreach ($m in $r.data.mediaItems.nodes) {
+        if ($year -and $m.year -and [math]::Abs($m.year - $year) -gt 1) { continue }
+        foreach ($rel in $m.releases) {
+            foreach ($d in $rel.discs) {
+                $titles = @($d.titles | ForEach-Object { [pscustomobject]@{ SourceFile = $_.sourceFile; Seconds = ConvertTo-VpSeconds $_.duration; Name = $_.item.title; Type = $_.itemType } })
+                $matched = @($ours | Where-Object { Get-VpTitleMatch $_ $titles }).Count
+                if ($matched / $ours.Count -gt $bestScore) {
+                    $bestScore = $matched / $ours.Count
+                    $best = [pscustomobject]@{ Match = "title search, $matched of $($ours.Count) runtimes"; Movie = "$($m.title) ($($m.year))"; Release = $rel.title; Disc = $d.name; Titles = $titles }
+                }
+            }
+        }
+    }
+    if ($bestScore -ge 0.6) { $best }
+}
+
+function Get-VpDvdCompareText {
+    # The text of the film's DVDCompare pages (every release, with extras and runtimes): the 4K page first for a 4K
+    # disc, then the Blu-ray one; at most two pages.
+    param([string]$Title, [bool]$Uhd)
+    $term = ($Title -replace '\{[^}]*\}|\(\d{4}\)', '').Trim()
+    if (!$term) { return $null }
+    $year = if ($Title -match '\((\d{4})\)') { $Matches[1] }
+    $get = { param($u, $body) (Invoke-WebRequest $u -Method $(if ($body) { 'Post' } else { 'Get' }) -Body $body -UserAgent 'Mozilla/5.0' -TimeoutSec 60 -ErrorAction Stop).Content }
+    try { $html = & $get 'https://www.dvdcompare.net/comparisons/search.php' @{ param = $term; searchtype = 'text' } }
+    catch { Write-VpLog "DVDCompare search failed: $($_.Exception.Message)" -Level Warn; return $null }
+    $hits = @([regex]::Matches($html, '<a[^>]+film\.php\?fid=(\d+)[^>]*>(.*?)</a>') | ForEach-Object {
+            [pscustomobject]@{ Fid = $_.Groups[1].Value; Label = [Net.WebUtility]::HtmlDecode(($_.Groups[2].Value -replace '<[^>]+>', '' -replace '\s+', ' ').Trim()) } })
+    if ($year) { $sameYear = @($hits | Where-Object Label -match "\($year\)"); if ($sameYear) { $hits = $sameYear } }
+    $rank = { param($h) if ($h.Label -match 'Blu-ray 4K') { if ($Uhd) { 0 } else { 1 } } elseif ($h.Label -match 'Blu-ray') { if ($Uhd) { 1 } else { 0 } } else { 2 } }
+    $pages = foreach ($h in @($hits | Sort-Object { & $rank $_ } | Select-Object -First 2)) {
+        try { $page = & $get "https://www.dvdcompare.net/comparisons/film.php?fid=$($h.Fid)" }
+        catch { Write-VpLog "DVDCompare page $($h.Fid) failed: $($_.Exception.Message)" -Level Warn; continue }
+        $text = $page -replace '(?is)<(script|style|iframe)\b.*?</\1>', '' -replace '(?i)<br[^>]*>|</(div|li|p|tr|td|h\d)>', "`n" -replace '<[^>]+>', ''
+        $text = ([Net.WebUtility]::HtmlDecode($text) -split "`n" | ForEach-Object { $_.Trim() } | Where-Object { $_ }) -join "`n"
+        "=== DVDCompare: $($h.Label) (https://www.dvdcompare.net/comparisons/film.php?fid=$($h.Fid))`n$($text.Substring(0, [math]::Min(40000, $text.Length)))"
+    }
+    if ($pages) { $pages -join "`n`n" }
+}
+
+function New-VpContactSheet {
+    # Frames from across a file for Claude to look at: a 4x2 contact sheet, plus a sheet of the first 100 seconds
+    # (title cards) or, for short titles, one large frame (menus, whose text is too small on a sheet). Returns the image paths.
+    param([string]$File, [int]$Seconds, [string]$Directory, [string]$Name)
+    New-Item -ItemType Directory -Path $Directory -Force | Out-Null
+    $tmp = Join-Path $Directory "$Name-tmp"; New-Item -ItemType Directory -Path $tmp -Force | Out-Null
+    try {
+        $length = [math]::Max(1, $Seconds)
+        for ($i = 1; $i -le 8; $i++) {
+            # input seeking (-ss before -i) jumps to a keyframe, so this stays quick on a two-hour 4K film
+            & ffmpeg -v error -y -ss ([math]::Round($length * ($i - 0.5) / 8, 2)) -i $File -frames:v 1 -vf 'scale=480:-2' (Join-Path $tmp "$i.jpg") 2>&1 | Out-Null
+        }
+        $sheet = Join-Path $Directory "$Name.jpg"
+        & ffmpeg -v error -y -i (Join-Path $tmp '%d.jpg') -vf 'tile=4x2' -frames:v 1 $sheet 2>&1 | Out-Null
+        if (Test-Path -LiteralPath $sheet) { $sheet }
+        if ($Seconds -gt 120) {
+            # the opening, where extras show their title card
+            Remove-Item (Join-Path $tmp '*.jpg')
+            $i = 0
+            foreach ($t in 4, 10, 18, 28, 40, 55, 75, 100) {
+                $i++
+                & ffmpeg -v error -y -ss $t -i $File -frames:v 1 -vf 'scale=480:-2' (Join-Path $tmp "$i.jpg") 2>&1 | Out-Null
+            }
+            $opening = Join-Path $Directory "$Name-opening.jpg"
+            & ffmpeg -v error -y -i (Join-Path $tmp '%d.jpg') -vf 'tile=4x2' -frames:v 1 $opening 2>&1 | Out-Null
+            if (Test-Path -LiteralPath $opening) { $opening }
+        }
+        else {
+            $large = Join-Path $Directory "$Name-large.jpg"
+            & ffmpeg -v error -y -ss ([math]::Round($length / 3, 2)) -i $File -frames:v 1 -vf 'scale=1600:-2' $large 2>&1 | Out-Null
+            if (Test-Path -LiteralPath $large) { $large }
+        }
+    }
+    finally { Remove-Item -LiteralPath $tmp -Recurse -Force -ErrorAction SilentlyContinue }
+}
+
+function Get-VpDiscFile {
+    # The MKVs in a folder with their runtime, video size and, from disc.json (written by Invoke-MakeMkv), the disc
+    # title each was ripped from
+    param([string]$Folder)
+    $sidecar = Join-Path $Folder 'disc.json'
+    $disc = if (Test-Path -LiteralPath $sidecar) { Get-Content -LiteralPath $sidecar -Raw -Encoding utf8 | ConvertFrom-Json }
+    $files = foreach ($f in Get-ChildItem -LiteralPath $Folder -Filter *.mkv -File | Sort-Object Name) {
+        $j = mkvmerge -J $f.FullName | ConvertFrom-Json
+        $v = @($j.tracks | Where-Object type -eq 'video')[0]
+        $t = if ($disc) { @($disc.Titles | Where-Object OutputFile -eq $f.Name)[0] }
+        [pscustomobject]@{
+            Name = $f.Name; FullName = $f.FullName; Folder = $Folder
+            Seconds = [int]([double]$j.container.properties.duration / 1e9); Video = "$($v.properties.pixel_dimensions)"
+            SourceFile = $t.SourceFile; DiscTitleName = $t.Name
+        }
+    }
+    [pscustomobject]@{ Folder = $Folder; Disc = $disc; Files = @($files) }
+}
+
+function ConvertTo-VpExtraPath {
+    # A proposed path inside the movie folder, made safe: '<name>.mkv' or '<Plex extras folder>\<name>.mkv'; $null otherwise
+    param([string]$Path)
+    $parts = @($Path -split '[\\/]' | ForEach-Object { ($_ -replace ':', ' -' -replace '[*?"<>|]', '' -replace '\s+', ' ').Trim().TrimEnd('.', ' ') } | Where-Object { $_ })
+    if ($parts.Count -eq 0 -or $parts.Count -gt 2 -or ($parts -match '^\.+$')) { return $null }
+    if ($parts[-1] -notmatch '\.mkv$') { $parts[-1] += '.mkv' }
+    if ($parts.Count -eq 2) {
+        $folder = $script:PlexExtraFolders | Where-Object { $_ -eq $parts[0] }
+        if (!$folder) { return $null }
+        $parts[0] = $folder
+    }
+    $parts -join '\'
+}
+
+$script:ExtraNamingSchema = '{"type":"object","properties":{"movie":{"type":"string"},"files":{"type":"array","items":{"type":"object","properties":{"id":{"type":"integer"},"action":{"type":"string","enum":["keep","junk","check"]},"path":{"type":"string"},"source":{"type":"string"},"note":{"type":"string"}},"required":["id","action","path","source","note"]}}},"required":["movie","files"]}'
+$script:ExtraNamingPrompt = @'
+You organize the titles ripped from a Blu-ray, UHD or DVD (already encoded to MKV) into a Plex movie folder.
+
+Stdin is JSON:
+- titleGiven: the film as the person named it (may be empty)
+- discs: each with its folder, volume name, TheDiscDB match (if the disc is in TheDiscDB) and files. Each file has an
+  id, its name, duration, video size, the disc's internal name for it and its source playlist (when known), and
+  theDiscDb: the item(s) TheDiscDB lists for it, "not listed" when the disc is in TheDiscDB but this title isn't
+  (usually junk), or null when the disc isn't in TheDiscDB. Files TheDiscDB doesn't name have "frames": image files
+  you can open with the Read tool: a contact sheet of 8 frames across the file, plus a sheet of its first 100 seconds
+  (where extras show their title card; read it) or, for short files, one large frame.
+- existingFolders: folders this film already has (the Plex library, earlier discs of the same film), with their files
+- dvdcompare: the text of the film's DVDCompare.net pages: every release with its extras and their runtimes
+
+Decide for every file, by id:
+- keep: the film, or a real extra. path is relative to the movie folder:
+  - the film: "<Movie (Year)>.mkv". A 2160p film gets ".2160p" before ".mkv". A different cut gets "{edition-<Cut>}"
+    right after the year, e.g. "Thriller A Cruel Picture (1973){edition-They Call Her One Eye}.mkv"; follow an existing
+    folder's edition naming.
+  - an extra: "<Folder>\<Name>.mkv", Folder one of:
+    Behind the Scenes (making-of documentaries, behind-the-scenes footage), Deleted Scenes (deleted, extended or
+    alternate scenes, outtakes), Featurettes (featurettes, video essays, other programmes about the film),
+    Interviews (interviews, Q&As, press conferences), Scenes, Shorts (short films), Trailers (trailers, teasers, TV and
+    radio spots), Other (galleries, music videos, commercials, anything else)
+- junk: not content: warnings, copyright and anti-piracy notices, logos and idents, menu backgrounds and loops, blank
+  clips. A menu is junk, but read it: menus often list the extras by name, in order.
+- check: anything you can't identify with confidence, and duplicates (e.g. a lower-resolution second copy of the film).
+  When in doubt, check rather than guess: a person looks at these. For junk and check, path is ignored.
+
+Names:
+- Use official names: TheDiscDB's for the files it names; otherwise the disc's menus or DVDCompare (match a file to a
+  listed extra by runtime, within about 2 seconds, in the release that fits the disc). Without an official name,
+  describe the content plainly, e.g. "Interview with Director Pascal Laugier".
+- Replace ":" with " - ". Don't use \ / * ? " < > |. Keep accents.
+- If an existing folder already has the same extra, use exactly its path, so the new file replaces it.
+- In a folder that gets several extras, number them "1. ", "2. " ... in the order of the disc's menu (or the listing).
+- movie: the movie folder name, "Title (Year)" as the film is known, without colons. Use titleGiven if it has a year,
+  else an existing folder's name if there is one.
+- source: where the name came from (TheDiscDB, menu, DVDCompare, frames, runtime). note: a few words of why,
+  especially for check and junk.
+'@
+
+function Rename-DiscExtra {
+    <#
+    .SYNOPSIS
+    Names a disc's encoded titles and moves them into a Plex movie folder (see the region notes above).
+    .EXAMPLE
+    Rename-DiscExtra 'C:\Users\tony\Desktop\Video\_tmp\.rip\Handbrake\THE_TERMINATOR_1984'
+    .EXAMPLE
+    Rename-DiscExtra .\VS396A, .\VS396B -Title 'Thriller A Cruel Picture (1973)' -WhatIf
+    #>
+    [cmdletbinding(SupportsShouldProcess = $true)]
+    param(
+        # Folders of encoded titles, one per disc; several discs of one film go into one movie folder
+        [parameter(Position = 0, ValueFromPipeline, ValueFromPipelineByPropertyName)]
+        [Alias('FullName')]
+        [string[]]$Path,
+        # The film, ideally as 'Title (Year)'; needed when the disc isn't in TheDiscDB and its volume name says little
+        [string]$Title,
+        # Where the movie, _junk and _check folders go; the folders' parent by default
+        [string]$DestinationRoot,
+        # The Plex library, to reuse an existing folder's names; skipped when it isn't reachable
+        [string]$LibraryPath = 'M:\Video\Movies',
+        [string]$Model = 'sonnet',
+        # Apply a saved (possibly edited) plan instead of working one out
+        [string]$PlanFile,
+        # Apply the plan without asking
+        [switch]$Force,
+        # Log file, or folder for an auto-named one; '' for none (see the Output and logging region)
+        [string]$LogFile = $script:DefaultLogDirectory
+    )
+    begin { $folders = [Collections.Generic.List[string]]::new() }
+    process { foreach ($p in $Path) { if ($p) { $folders.Add((Resolve-Path -LiteralPath $p).ProviderPath.TrimEnd('\')) } } }
+    end {
+        # -WhatIf only holds back the moves: the frames, log, request and plan files are still written
+        $showOnly = [bool]$WhatIfPreference
+        $WhatIfPreference = $false
+        $logName = if ($Title) { $Title } elseif ($folders.Count) { Split-Path $folders[0] -Leaf } else { 'plan' }
+        $vpLogFile = Resolve-VpLogFile $PSBoundParameters $LogFile "$logName extras"
+        if ($PlanFile) { $plan = Get-Content -LiteralPath $PlanFile -Raw -Encoding utf8 | ConvertFrom-Json }
+        else {
+            if (!$folders.Count) { throw 'Give the folder(s) of encoded titles, or -PlanFile' }
+            $plan = New-VpExtraPlan -Folders $folders -Title $Title -DestinationRoot $DestinationRoot -LibraryPath $LibraryPath -Model $Model
+            $planPath = Join-Path (Get-VpLogDirectory) "$(Get-Date -Format 'yyyyMMdd-HHmmss') $($plan.Movie -replace '[\\/:*?"<>|]', '_') extras plan.json"
+            $plan | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath $planPath -Encoding utf8
+        }
+
+        $relative = { param($p) if ($p.StartsWith("$($plan.Root)\")) { $p.Substring($plan.Root.Length + 1) } else { $p } }
+        Write-VpLog "Plan for '$($plan.Movie)' in $($plan.Root):" -Level Step
+        foreach ($item in @($plan.Items | Where-Object Action -ne 'junk' | Sort-Object { @{ keep = 0; check = 1 }[$_.Action] }, Target)) {
+            Write-VpLog ("{0,-5} {1,8}  {2}  [{3}{4}]" -f $item.Action, $item.Duration, (& $relative $item.Target), $item.From, $(if ($item.Note -and $item.Action -ne 'keep') { ": $($item.Note)" })) -Level Info
+        }
+        $junk = @($plan.Items | Where-Object Action -eq 'junk')
+        if ($junk) { Write-VpLog "junk  $($junk.Count) file(s) to _junk: $(($junk | ForEach-Object { Split-Path $_.Source -Leaf }) -join ', ')" -Level Info }
+        $junk | ForEach-Object { Write-VpLog "junk: $($_.Source) - $($_.Note)" }
+        if ($planPath) { Write-VpLog "Plan saved to $planPath (edit it and apply with -PlanFile to change names)" -Level Info }
+
+        if ($showOnly) { Write-VpLog "What if: would move $(@($plan.Items).Count) file(s) for '$($plan.Movie)'" -Level Info; return }
+        if (!$Force -and (Read-Host 'Apply this plan? [y/N]') -notmatch '^y') { Write-VpLog 'Plan not applied' -Level Info; return }
+
+        $moved = 0
+        foreach ($item in $plan.Items) {
+            if (!(Test-Path -LiteralPath $item.Source)) { Write-VpLog "Missing, not moved: $($item.Source)" -Level Warn; continue }
+            if (Test-Path -LiteralPath $item.Target) { Write-VpLog "Already exists, not moved: $($item.Target)" -Level Warn; continue }
+            New-Item -ItemType Directory -Path (Split-Path $item.Target) -Force | Out-Null
+            Move-Item -LiteralPath $item.Source -Destination $item.Target
+            Write-VpLog "Moved '$($item.Source)' -> '$($item.Target)'"
+            $moved++
+        }
+        # disc.json goes to the log folder (useful for contributing the disc to TheDiscDB); emptied folders are removed
+        foreach ($folder in $plan.Folders) {
+            $sidecar = Join-Path $folder 'disc.json'
+            if (Test-Path -LiteralPath $sidecar) {
+                Move-Item -LiteralPath $sidecar -Destination (Join-Path (Get-VpLogDirectory) "$(Get-Date -Format 'yyyyMMdd-HHmmss') $(Split-Path $folder -Leaf).disc.json") -Force
+            }
+            if ((Test-Path -LiteralPath $folder) -and !(Get-ChildItem -LiteralPath $folder -Force)) { Remove-Item -LiteralPath $folder }
+        }
+        Write-VpLog "Moved $moved of $(@($plan.Items).Count) file(s): $($plan.MovieDirectory)" -Level Done
+        Write-Output $plan.MovieDirectory
+    }
+}
+
+function New-VpExtraPlan {
+    # Works out Rename-DiscExtra's plan: { Movie, MovieDirectory, Root, Folders, Items = Action/Source/Target/Duration/From/Note }
+    param([string[]]$Folders, [string]$Title, [string]$DestinationRoot, [string]$LibraryPath, [string]$Model)
+    $root = if ($DestinationRoot) { $DestinationRoot.TrimEnd('\') } else { Split-Path $Folders[0] }
+    Write-VpLog "Naming the titles in $(($Folders | ForEach-Object { "'$(Split-Path $_ -Leaf)'" }) -join ', ')" -Level Step
+    $discs = @($Folders | ForEach-Object { Get-VpDiscFile $_ })
+    $id = 0
+    foreach ($f in $discs.Files) { $id++; $f | Add-Member -NotePropertyName Id -NotePropertyValue $id }
+    $all = @($discs.Files)
+    if (!$all) { throw "No MKV files in $($Folders -join ', ')" }
+
+    # 1. TheDiscDB: by the disc's identifiers, else by title and runtimes
+    foreach ($d in $discs) {
+        $tdd = if ($d.Disc.GlobalDiscId -or $d.Disc.ContentHash) { Get-VpTheDiscDbDisc $d.Disc.GlobalDiscId $d.Disc.ContentHash }
+        if (!$tdd) {
+            $hint = if ($Title) { $Title } elseif ($d.Disc.DiscName) { $d.Disc.DiscName } else { Split-Path $d.Folder -Leaf }
+            $hint = ($hint -replace '_', ' ' -replace '(?i)\b(4K|UHD|Blu-?ray|disc \d+|\d{4})\b', '' -replace '\s+-\s*$|\s+', ' ').Trim(' ', '-')
+            $tdd = Find-VpTheDiscDbDisc $hint $d.Files
+        }
+        $d | Add-Member -NotePropertyName TheDiscDb -NotePropertyValue $tdd
+        foreach ($f in $d.Files) {
+            # "<type>: <name>" (several joined with " OR " when runtimes alone can't tell them apart), 'not listed', or $null
+            $named = @(if ($tdd) { Get-VpTitleMatch $f $tdd.Titles | Where-Object Name })
+            $value = if (!$tdd) { $null } elseif ($named) { ($named | ForEach-Object { "$($_.Type): $($_.Name)" }) -join ' OR ' } else { 'not listed' }
+            $f | Add-Member -NotePropertyName TheDiscDb -NotePropertyValue $value
+        }
+        Write-VpLog "$(Split-Path $d.Folder -Leaf): $(if ($tdd) { "TheDiscDB has $($tdd.Movie), $($tdd.Release) / $($tdd.Disc) ($($tdd.Match)); names $(@($d.Files | Where-Object { $_.TheDiscDb -and $_.TheDiscDb -ne 'not listed' }).Count) of $($d.Files.Count) files" } else { 'not in TheDiscDB' })" -Level Info
+    }
+    $movieGuess = if ($Title) { $Title } else { @($discs.TheDiscDb | Where-Object { $_ } | ForEach-Object Movie)[0] }
+    if (!$movieGuess) { $movieGuess = ((Split-Path $discs[0].Folder -Leaf) -replace '_', ' ' -replace '(?i)\b(4K|UHD|Blu-?ray)\b', '' -replace '\s+', ' ').Trim(' ', '-') }
+
+    # 2. For files TheDiscDB doesn't name: DVDCompare listings and frames
+    $unnamed = @($all | Where-Object { !$_.TheDiscDb -or ($_.TheDiscDb -eq 'not listed' -and $_.Seconds -ge 120) })
+    $dvdCompare = $null
+    if ($unnamed) {
+        $uhd = [bool]($all | Where-Object { $_.Video -match 'x(\d+)$' -and [int]$Matches[1] -gt 1100 })
+        $dvdCompare = Get-VpDvdCompareText $movieGuess $uhd
+        Write-VpLog "DVDCompare: $(if ($dvdCompare) { "$(([regex]::Matches($dvdCompare, '(?m)^=== ')).Count) page(s)" } else { 'nothing found' })" -Level Info
+        $frameDir = Join-Path $env:TEMP "fmVideoProcessing\frames\$(Get-Date -Format 'yyyyMMdd-HHmmss')"
+        $n = 0
+        foreach ($f in $unnamed) {
+            $n++
+            Write-Progress -Id 1 -Activity 'Taking frames of the unnamed titles' -Status "$($f.Name) ($n of $($unnamed.Count))" -PercentComplete (100 * $n / $unnamed.Count)
+            $f | Add-Member -NotePropertyName Frames -NotePropertyValue @(New-VpContactSheet $f.FullName $f.Seconds $frameDir "file$($f.Id)")
+        }
+        Write-Progress -Id 1 -Activity 'Taking frames of the unnamed titles' -Completed
+    }
+
+    # Existing folders for the film (library, earlier discs), so names and numbering carry on
+    $term = ($movieGuess -replace '\{[^}]*\}|\(\d{4}\)', '' -replace '[\\/:*?"<>|\[\]]', '').Trim()
+    $existing = @(foreach ($base in @($LibraryPath, $root)) {
+            if (!$base -or !$term) { continue }
+            try { $dirs = @(Get-ChildItem -LiteralPath $base -Directory -ErrorAction Stop | Where-Object { $_.Name -like "$term*" -and $_.FullName -notin $Folders } | Select-Object -First 3) }
+            catch { Write-VpLog "Couldn't read $base`: $_"; continue }
+            foreach ($dir in $dirs) {
+                [ordered]@{ folder = $dir.FullName; files = @(Get-ChildItem -LiteralPath $dir.FullName -Recurse -File -Filter *.mkv | ForEach-Object { $_.FullName.Substring($dir.FullName.Length + 1) }) }
+            }
+        })
+
+    # 3. Claude weighs it all
+    $request = [ordered]@{
+        titleGiven      = $Title
+        discs           = @(foreach ($d in $discs) {
+                [ordered]@{
+                    folder     = Split-Path $d.Folder -Leaf
+                    volumeName = $d.Disc.Volume
+                    theDiscDb  = if ($d.TheDiscDb) { [ordered]@{ movie = $d.TheDiscDb.Movie; release = $d.TheDiscDb.Release; disc = $d.TheDiscDb.Disc; matchedBy = $d.TheDiscDb.Match } }
+                    files      = @(foreach ($f in $d.Files) {
+                            [ordered]@{ id = $f.Id; file = $f.Name; duration = [timespan]::FromSeconds($f.Seconds).ToString('h\:mm\:ss'); video = $f.Video
+                                discTitleName = $f.DiscTitleName; sourcePlaylist = $f.SourceFile; theDiscDb = $f.TheDiscDb; frames = $f.Frames }
+                        })
+                }
+            })
+        existingFolders = $existing
+        dvdcompare      = $dvdCompare
+    }
+    $answer = $null
+    if (Get-Command claude -CommandType Application -ErrorAction SilentlyContinue) {
+        Write-Progress -Id 1 -Activity 'Naming the titles with Claude' -Status "$($all.Count) file(s), $($unnamed.Count) without a TheDiscDB name"
+        $runDir = if ($frameDir -and (Test-Path -LiteralPath $frameDir)) { $frameDir } else { Join-Path $env:TEMP 'fmVideoProcessing\review' }
+        New-Item -ItemType Directory -Path $runDir -Force | Out-Null
+        Push-Location $runDir
+        try {
+            $requestJson = $request | ConvertTo-Json -Depth 8
+            $requestPath = Join-Path (Get-VpLogDirectory) "$(Get-Date -Format 'yyyyMMdd-HHmmss') $($movieGuess -replace '[\\/:*?"<>|]', '_') extras request.json"
+            Set-Content -LiteralPath $requestPath $requestJson -Encoding utf8
+            Write-VpLog "What Claude is given: $requestPath"
+            $raw = $requestJson | claude -p $script:ExtraNamingPrompt --model $Model --tools Read --allowedTools Read --output-format json `
+                --json-schema $script:ExtraNamingSchema --no-session-persistence --setting-sources "" 2>&1
+        }
+        finally { Pop-Location; Write-Progress -Id 1 -Activity 'Naming the titles with Claude' -Completed }
+        try { $r = ($raw -join "`n") | ConvertFrom-Json } catch { $r = $null }
+        if ($r) { Write-VpLog "Claude: $($r.num_turns) turn(s), `$$([math]::Round([double]$r.total_cost_usd, 2)), $([math]::Round([double]$r.duration_ms / 1000))s" }
+        if ($r -and !$r.is_error -and $r.structured_output) { $answer = $r.structured_output }
+        else { Write-VpLog "Claude couldn't name the titles: $($raw | Select-Object -Last 1)" -Level Warn }
+    }
+    else { Write-VpLog "Claude Code ('claude') isn't on PATH: only TheDiscDB names are used" -Level Warn }
+    if ($frameDir) { Remove-Item -LiteralPath $frameDir -Recurse -Force -ErrorAction SilentlyContinue }
+
+    # The plan, checked: every file once, safe paths in Plex's folders, no clashes (those go to _check)
+    $movie = if ($Title -match '\(\d{4}\)') { $Title } elseif ($answer.movie) { $answer.movie } else { $movieGuess }
+    $movie = ($movie -replace ':', ' -' -replace '[\\/*?"<>|]', '' -replace '\s+', ' ').Trim()
+    $libraryMatch = @($existing | Where-Object { (Split-Path $_.folder -Leaf) -eq $movie })[0]
+    if ($libraryMatch) { $movie = Split-Path $libraryMatch.folder -Leaf }   # the library's exact spelling
+    $movieDir = Join-Path $root $movie
+    $taken = @{}
+    $items = foreach ($f in $all) {
+        $c = @($answer.files | Where-Object id -eq $f.Id)[0]
+        $action = if ($c) { $c.action } else { 'check' }
+        $from = if ($c) { $c.source } else { 'none' }
+        $note = if ($c) { $c.note } else { 'not named' }
+        if (!$c -and $f.TheDiscDb -and $f.TheDiscDb -ne 'not listed') {
+            # no answer from Claude: TheDiscDB's name as is
+            $type, $name = ($f.TheDiscDb -split ' OR ')[0] -split ': ', 2
+            $folder = @{ MainMovie = ''; DeletedScene = 'Deleted Scenes'; Trailer = 'Trailers' }[$type]
+            if ($null -eq $folder) { $folder = 'Featurettes' }
+            $action = 'keep'; $from = 'TheDiscDB'; $note = ''
+            $c = [pscustomobject]@{ path = $(if ($folder) { "$folder\$name" } else { $movie }) }
+        }
+        elseif (!$c -and $f.TheDiscDb -eq 'not listed' -and $f.Seconds -lt 120) { $action = 'junk'; $note = 'not listed by TheDiscDB' }
+        $target = $null
+        if ($action -eq 'keep') {
+            $rel = ConvertTo-VpExtraPath $c.path
+            if ($rel) { $target = Join-Path $movieDir $rel } else { $action = 'check'; $note = "unusable name '$($c.path)'" }
+        }
+        if ($target -and ($taken[$target] -or (Test-Path -LiteralPath $target))) { $action = 'check'; $note = "name taken: $($c.path)"; $target = $null }
+        if (!$target) {
+            $prefix = if ($discs.Count -gt 1) { "$(Split-Path $f.Folder -Leaf) - " } else { '' }
+            $target = Join-Path $root "_$action\$movie\$prefix$($f.Name)"
+        }
+        $taken[$target] = $true
+        [pscustomobject]@{ Action = $action; Source = $f.FullName; Target = $target; Duration = [timespan]::FromSeconds($f.Seconds).ToString('h\:mm\:ss'); From = $from; Note = $note }
+    }
+    [pscustomobject]@{ Movie = $movie; MovieDirectory = $movieDir; Root = $root; Folders = @($Folders); Items = @($items) }
+}
+
+<#
+.SYNOPSIS
+Rips a disc and turns it into a Plex movie folder: Invoke-MakeMkv, Invoke-Handbrake, Add-OcrSubtitle, Rename-DiscExtra.
+.EXAMPLE
+Invoke-DiscRip
+.EXAMPLE
+Invoke-DiscRip -Title 'Thriller A Cruel Picture (1973)'   # a disc whose volume name says little (e.g. VS396A)
+#>
+function Invoke-DiscRip {
+    [cmdletbinding(SupportsShouldProcess = $true)]
+    param(
+        [parameter(Position = 0)]
+        [string]$Source = 'D:\',
+        # The film, as 'Title (Year)'; helps naming when the disc isn't in TheDiscDB
+        [string]$Title,
+        [string]$MakeMkvDirectory = 'C:\Users\tony\Desktop\Video\_tmp\.rip\MakeMKV',
+        [string]$HandbrakeDirectory = 'C:\Users\tony\Desktop\Video\_tmp\.rip\Handbrake',
+        [int]$MinLengthSeconds = 5,
+        [switch]$SkipOcrSubtitles,
+        # Leave the encoded titles under their MakeMKV names
+        [switch]$SkipRename,
+        [switch]$SkipUpdateCheck,
+        # Log file, or folder for an auto-named one; '' for none (see the Output and logging region)
+        [string]$LogFile = $script:DefaultLogDirectory
+    )
+    if (!$SkipUpdateCheck) { Confirm-VideoToolUpdate }
+    $vpLogFile = Resolve-VpLogFile $PSBoundParameters $LogFile "$(if ($Title) { $Title } else { 'disc' }) rip"
+    $started = Get-Date
+    $ripped = Invoke-MakeMkv $Source -DestinationDirectory $MakeMkvDirectory -MinLengthSeconds $MinLengthSeconds -SkipUpdateCheck
+    if (!$ripped) { return }
+    $encoded = Invoke-Handbrake $ripped -DestinationDirectory $HandbrakeDirectory -SkipUpdateCheck
+    if (!$encoded) { return }
+    if (!$SkipOcrSubtitles) { Add-OcrSubtitle $encoded }
+    Write-VpLog "Ripped, encoded$(if (!$SkipOcrSubtitles) { ' and subtitled' }) in $(Format-VpDuration ((Get-Date) - $started))" -Level Done
+    if ($SkipRename) { $encoded } else { Rename-DiscExtra $encoded -Title $Title }
 }
 #endregion
 
@@ -1402,6 +1924,8 @@ function Confirm-VideoToolUpdate {
 }
 #endregion
 
+Export-ModuleMember -Function Invoke-DiscRip
+Export-ModuleMember -Function Rename-DiscExtra
 Export-ModuleMember -Function Invoke-MakeMkv
 Export-ModuleMember -Function Invoke-Handbrake
 Export-ModuleMember -Function Invoke-ReencodeQueue
