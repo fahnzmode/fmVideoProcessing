@@ -1375,6 +1375,8 @@ You organize the titles ripped from a Blu-ray, UHD or DVD (already encoded to MK
 
 Stdin is JSON:
 - titleGiven: the film as the person named it (may be empty)
+- editionGiven: an edition label for the film's file, e.g. "{edition-Criterion}" (may be empty). The main film's file
+  gets it right after the year: "PlayTime (1967){edition-Criterion}.2160p.mkv". The movie folder never has it.
 - discs: each with its folder, volume name, TheDiscDB match (if the disc is in TheDiscDB) and files. Each file has an
   id, its name, duration, video size, the disc's internal name for it and its source playlist (when known), and
   theDiscDb: the item(s) TheDiscDB lists for it, "not listed" when the disc is in TheDiscDB but this title isn't
@@ -1495,6 +1497,9 @@ function Rename-DiscExtra {
 function New-VpExtraPlan {
     # Works out Rename-DiscExtra's plan: { Movie, MovieDirectory, Root, Folders, Items = Action/Source/Target/Duration/From/Note }
     param([string[]]$Folders, [string]$Title, [string]$DestinationRoot, [string]$LibraryPath, [string]$Model)
+    # '{edition-X}' in -Title belongs in the film's file name, not the folder name
+    $edition = if ($Title -match '\{edition-[^}]+\}') { $Matches[0] }
+    $Title = ($Title -replace '\{edition-[^}]+\}', '').Trim()
     $root = if ($DestinationRoot) { $DestinationRoot.TrimEnd('\') } else { Split-Path $Folders[0] }
     Write-VpLog "Naming the titles in $(($Folders | ForEach-Object { "'$(Split-Path $_ -Leaf)'" }) -join ', ')" -Level Step
     $discs = @($Folders | ForEach-Object { Get-VpDiscFile $_ })
@@ -1554,6 +1559,7 @@ function New-VpExtraPlan {
     # 3. Claude weighs it all
     $request = [ordered]@{
         titleGiven      = $Title
+        editionGiven    = $edition
         discs           = @(foreach ($d in $discs) {
                 [ordered]@{
                     folder     = Split-Path $d.Folder -Leaf
@@ -1615,6 +1621,8 @@ function New-VpExtraPlan {
         $target = $null
         if ($action -eq 'keep') {
             $rel = ConvertTo-VpExtraPath $c.path
+            # the given edition on the film's file (a file in the folder itself without an edition of its own)
+            if ($rel -and $edition -and $rel -notmatch '\\|\{edition-' -and $rel.StartsWith($movie)) { $rel = $movie + $edition + $rel.Substring($movie.Length) }
             if ($rel) { $target = Join-Path $movieDir $rel } else { $action = 'check'; $note = "unusable name '$($c.path)'" }
         }
         if ($target -and ($taken[$target] -or (Test-Path -LiteralPath $target))) { $action = 'check'; $note = "name taken: $($c.path)"; $target = $null }

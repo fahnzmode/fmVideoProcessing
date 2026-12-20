@@ -5,6 +5,7 @@ PowerShell module wrapping MakeMKV, HandBrakeCLI, MediaInfo, MKVToolNix and Subt
 ```powershell
 Invoke-DiscRip                                            # the disc in D:
 Invoke-DiscRip -Title 'Thriller A Cruel Picture (1973)'   # when the disc isn't in TheDiscDB and its volume name says little
+Invoke-DiscRip -Title 'PlayTime (1967){edition-Criterion}'   # an edition goes on the film's file name, not the folder
 ```
 
 `Invoke-DiscRip` runs the four steps in turn, each of which can also be run on its own (or piped, `Invoke-MakeMkv | Invoke-Handbrake | Add-OcrSubtitle -PassThru | Rename-DiscExtra`):
