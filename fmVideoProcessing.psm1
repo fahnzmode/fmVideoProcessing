@@ -1431,6 +1431,8 @@ function Rename-DiscExtra {
         [string[]]$Path,
         # The film, ideally as 'Title (Year)'; needed when the disc isn't in TheDiscDB and its volume name says little
         [string]$Title,
+        # Edition for the film's file name, e.g. 'Criterion' -> 'PlayTime (1967){edition-Criterion}.2160p.mkv'
+        [string]$Edition,
         # Where the movie, _junk and _check folders go; the folders' parent by default
         [string]$DestinationRoot,
         # The Plex library, to reuse an existing folder's names; skipped when it isn't reachable
@@ -1454,7 +1456,7 @@ function Rename-DiscExtra {
         if ($PlanFile) { $plan = Get-Content -LiteralPath $PlanFile -Raw -Encoding utf8 | ConvertFrom-Json }
         else {
             if (!$folders.Count) { throw 'Give the folder(s) of encoded titles, or -PlanFile' }
-            $plan = New-VpExtraPlan -Folders $folders -Title $Title -DestinationRoot $DestinationRoot -LibraryPath $LibraryPath -Model $Model
+            $plan = New-VpExtraPlan -Folders $folders -Title $Title -Edition $Edition -DestinationRoot $DestinationRoot -LibraryPath $LibraryPath -Model $Model
             $planPath = Join-Path (Get-VpLogDirectory) "$(Get-Date -Format 'yyyyMMdd-HHmmss') $($plan.Movie -replace '[\\/:*?"<>|]', '_') extras plan.json"
             $plan | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath $planPath -Encoding utf8
         }
@@ -1496,9 +1498,10 @@ function Rename-DiscExtra {
 
 function New-VpExtraPlan {
     # Works out Rename-DiscExtra's plan: { Movie, MovieDirectory, Root, Folders, Items = Action/Source/Target/Duration/From/Note }
-    param([string[]]$Folders, [string]$Title, [string]$DestinationRoot, [string]$LibraryPath, [string]$Model)
-    # '{edition-X}' in -Title belongs in the film's file name, not the folder name
-    $edition = if ($Title -match '\{edition-[^}]+\}') { $Matches[0] }
+    param([string[]]$Folders, [string]$Title, [string]$Edition, [string]$DestinationRoot, [string]$LibraryPath, [string]$Model)
+    # The edition goes in the film's file name, not the folder name ('{edition-X}' in -Title also works)
+    $edition = if ($Edition) { "{edition-$(($Edition -replace '^\{?edition-|\}$', '' -replace '[\\/:*?"<>|{}]', '').Trim())}" }
+    elseif ($Title -match '\{edition-[^}]+\}') { $Matches[0] }
     $Title = ($Title -replace '\{edition-[^}]+\}', '').Trim()
     $root = if ($DestinationRoot) { $DestinationRoot.TrimEnd('\') } else { Split-Path $Folders[0] }
     Write-VpLog "Naming the titles in $(($Folders | ForEach-Object { "'$(Split-Path $_ -Leaf)'" }) -join ', ')" -Level Step
@@ -1651,6 +1654,8 @@ function Invoke-DiscRip {
         [string]$Source = 'D:\',
         # The film, as 'Title (Year)'; helps naming when the disc isn't in TheDiscDB
         [string]$Title,
+        # Edition for the film's file name, e.g. 'Criterion' (see Rename-DiscExtra)
+        [string]$Edition,
         [string]$MakeMkvDirectory = 'C:\Users\tony\Desktop\Video\_tmp\.rip\MakeMKV',
         [string]$HandbrakeDirectory = 'C:\Users\tony\Desktop\Video\_tmp\.rip\Handbrake',
         [int]$MinLengthSeconds = 5,
@@ -1670,7 +1675,7 @@ function Invoke-DiscRip {
     if (!$encoded) { return }
     if (!$SkipOcrSubtitles) { Add-OcrSubtitle $encoded }
     Write-VpLog "Ripped, encoded$(if (!$SkipOcrSubtitles) { ' and subtitled' }) in $(Format-VpDuration ((Get-Date) - $started))" -Level Done
-    if ($SkipRename) { $encoded } else { Rename-DiscExtra $encoded -Title $Title }
+    if ($SkipRename) { $encoded } else { Rename-DiscExtra $encoded -Title $Title -Edition $Edition }
 }
 #endregion
 
