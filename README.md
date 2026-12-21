@@ -13,7 +13,7 @@ Invoke-DiscRip -Title 'PlayTime (1967)' -Edition Criterion   # PlayTime (1967)\P
 1. `Invoke-MakeMkv`: rips the disc's titles (skipping duplicate playlists and "play all" titles) and records the disc in `disc.json`
 2. `Invoke-Handbrake`: encodes them (see [Audio](#audio) and [Re-encoding](#re-encoding-existing-rips) for the settings)
 3. `Add-OcrSubtitle`: adds SRT versions of the English image subtitles ([Subtitles](#subtitles); skip with `-SkipOcrSubtitles`)
-4. `Rename-DiscExtra`: names the film and its extras and moves them into a Plex movie folder, after you confirm ([Naming](#naming-the-film-and-its-extras); skip with `-SkipRename`)
+4. `Rename-DiscExtra`: names the film and its extras and moves them into a Plex movie folder, after you confirm ([Naming](#naming-the-film-and-its-extras); `-Force` applies the plan without asking, `-SkipRename` skips the step)
 
 ## Tools
 

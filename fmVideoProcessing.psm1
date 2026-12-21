@@ -1662,6 +1662,8 @@ function Invoke-DiscRip {
         [switch]$SkipOcrSubtitles,
         # Leave the encoded titles under their MakeMKV names
         [switch]$SkipRename,
+        # Apply the naming plan without asking (it's still shown, saved and logged; doubtful files still go to _check)
+        [switch]$Force,
         [switch]$SkipUpdateCheck,
         # Log file, or folder for an auto-named one; '' for none (see the Output and logging region)
         [string]$LogFile = $script:DefaultLogDirectory
@@ -1675,7 +1677,7 @@ function Invoke-DiscRip {
     if (!$encoded) { return }
     if (!$SkipOcrSubtitles) { Add-OcrSubtitle $encoded }
     Write-VpLog "Ripped, encoded$(if (!$SkipOcrSubtitles) { ' and subtitled' }) in $(Format-VpDuration ((Get-Date) - $started))" -Level Done
-    if ($SkipRename) { $encoded } else { Rename-DiscExtra $encoded -Title $Title -Edition $Edition }
+    if ($SkipRename) { $encoded } else { Rename-DiscExtra $encoded -Title $Title -Edition $Edition -Force:$Force }
 }
 #endregion
 
